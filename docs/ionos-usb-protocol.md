@@ -15,7 +15,7 @@ Scope: the native USB CDC link between the ESP32-S3 and a PC. The WiFi paths
 | item | v1 (today) | v2 |
 |---|---|---|
 | USB class | CDC-ACM, one interface (ESP32-S3 USB-Serial-JTAG, `ARDUINO_USB_MODE=1`) | **since 2026-11-04: CDC-ACM on the USB-OTG peripheral (TinyUSB via esp_tinyusb, `IONOS_USB_TINYUSB=1`)** — new PID, so a new COM number; no chip reset on DTR/RTS; flashing stays on the UART. A composite (2× CDC) is not required |
-| identity | Espressif VID 0x303A / PID 0x1001, serial = chip MAC (ESP ROM) | own PID (pid.codes request) **or** keep 0x303A:0x1001 and identify by the `MSG1` hello block (see 4.3). Decision open; the hello block is mandatory either way, so hosts never depend on VID/PID alone. |
+| identity | Espressif VID 0x303A / PID 0x1001, serial = chip MAC (ESP ROM) | **own PID 0x303A:0x7016 "Z2Labs - Ionos SDR"**, allocated by Espressif (espressif/usb-pids#505, 2026-12-01; firmware: `CONFIG_TINYUSB_DESC_CUSTOM_PID=0x7016`). Hosts match on 0x7016 only; the generic 0x4001 / 0x1001 are shared by every ESP32-S3 and are not opened blindly. The `MSG1` hello block (see 4.3) stays mandatory. |
 | baud / flow control | ignored (USB bulk); DTR/RTS must **not** reset the board (`enableReboot(false)` / HWCDC: no auto-reset on this path) | same |
 | direction device → host | binary blocks, fixed **1040 B** | same, three block types |
 | direction host → device | nothing | text lines, `\n`-terminated, ASCII, ≤ 80 chars |
@@ -146,7 +146,7 @@ device← MSG1 t2: blk_s=390.0 lost=0 rssi=-118 usbdrop=0 heap_min=81   (every 2
 - `MSG1` encoder with a small queue, sharing the USB writer with the block path (blocks have priority; messages are dropped, not blocks).
 - Hello on DTR, `CAP?`, `VER?` (needs `FW_VERSION` from `git describe` in `platformio.ini` and a version string in `iq_capture` + `v?`).
 - `FH`, `R`, `G` wrappers; `MODE` wired to UI-M4.
-- Optional later: own PID; TX exposure (`tx=1`).
+- Own PID: done (0x303A:0x7016, 2026-12-01). Optional later: TX exposure (`tx=1`).
 
 ## 7b. Implementation status (firmware `board/ionos-mini-idf`, 2026-11-03)
 
@@ -208,6 +208,6 @@ loss); parse by offset (`tools/usb_host_test.py` fixed). Because of that the
 
 ## 8. Open points
 
-- USB identity: own PID vs. hello-only identification (hello is mandatory regardless).
+- ~~USB identity~~: settled - own PID 0x303A:0x7016 plus the mandatory hello.
 - `fs_in_hz` is 400 kHz today; higher input rates (other radioconfs) fit in the 20-bit field up to 1 048 575 Hz — above that the header needs a new magic (`IQB3`), not a field reinterpretation.
 - RX analogue gain: RAIL AGC only; if a future radio board exposes LNA steps, `G` grows a second argument, the hello gets `gain_list=`.
