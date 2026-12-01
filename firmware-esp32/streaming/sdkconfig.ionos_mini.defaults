@@ -245,3 +245,10 @@ CONFIG_TINYUSB_CDC_TX_BUFSIZE=4096
 CONFIG_TINYUSB_DESC_MANUFACTURER_STRING="Ionos SDR"
 CONFIG_TINYUSB_DESC_PRODUCT_STRING="ionos-sdr-mini"
 CONFIG_TINYUSB_DESC_CDC_STRING="Ionos SDR I/Q"
+# Own USB PID 0x303A:0x7016 "Z2Labs - Ionos SDR", allocated by Espressif
+# (espressif/usb-pids#505, 2026-12-01). The TinyUSB default PID (0x4001) is shared
+# by every ESP32-S3 TinyUSB CDC device; host drivers (SoapyIonos, udev, SatHunter)
+# match on 0x7016 only. NOTE: the generated .pio/build/<env>/sdkconfig keeps the old
+# value - delete it once so these defaults are applied.
+CONFIG_TINYUSB_DESC_USE_DEFAULT_PID=n
+CONFIG_TINYUSB_DESC_CUSTOM_PID=0x7016
