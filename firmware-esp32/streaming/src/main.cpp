@@ -309,6 +309,7 @@
 #include "cw_rx.h"          /* CW Morse decoder */
 #include "ais_mode.h"       /* AIS receiver, NMEA on TCP 10110 */
 #include "adsb_esp.h"       /* ADS-B: aircraft table, tar1090/readsb JSON on :8080 */
+#include "nfm_play.h"       /* NBFM TX from MP3 files on LittleFS, file server on :8081 */
 #define MAP_META_ONLY
 #include "map_data.h"       /* TFT base maps: MAP_LAT0/LON0, MAP_LEVELS (zoom choice in view_adsb) */
 #include "radio_sm.h"       /* the FG23's state from its blocks (docs/radio-state-machine.md) */
@@ -1531,20 +1532,36 @@ static uint8_t  fm_fmt = 0;              /* 0: GO  = int8 @115200;  1: GO2 = 14-
 static uint32_t fm_t = 0, fm_bytes = 0, fm_log_ms = 0, fm_log_bytes = 0;
 static char     fm_line[48];
 static uint8_t  fm_len = 0;
+/* Local source (2026-12-03): an MP3 from LittleFS (nfm_play) instead of the
+ * TCP client. Same states; the header lines come from fm_hdr, and state 3
+ * paces the bytes itself at 16000 B/s (100 ms ahead) - the FG23's 300 ms
+ * jitter buffer and +-0.8 % trim absorb the clock difference. */
+static uint8_t  fm_src = 0;              /* 0: TCP client (pmr_tx.py), 1: nfm_play */
+static char     fm_hdr[6][20];
+static uint8_t  fm_hdr_n = 0, fm_hdr_i = 0;
+static int64_t  fm_t0_us = 0;
+static uint32_t fm_under = 0;            /* local: silence bytes sent because the decoder lagged */
+static bool     fm_stop_req = false;
+static void     rm_after_tx(void);
 
 static void fm_tick(uint32_t now)
 {
 #if CMDLINK_ENABLE
-  if (!fm_srv_up) {
-    if (WiFi.status() == WL_CONNECTED) { srv_fm.begin(); srv_fm.setNoDelay(true); fm_srv_up = true;
-      DIAG.printf("NBFM: TCP %d ready (lines, GO, then int8 PCM 8 kHz)\n", FM_PORT); }
-    return;
+  if (!fm_srv_up && WiFi.status() == WL_CONNECTED) {
+    srv_fm.begin(); srv_fm.setNoDelay(true); fm_srv_up = true;
+    DIAG.printf("NBFM: TCP %d ready (lines, GO, then int8 PCM 8 kHz)\n", FM_PORT);
+  }
+  if (!fm_srv_up && fm_src == 0) return;
+  /* A local transmission owns the transmitter: a PC client is refused meanwhile. */
+  if (fm_srv_up && fm_src == 1 && srv_fm.hasClient()) {
+    WiFiClient n = srv_fm.accept(); n.print("busy: local NFM TX\n"); n.stop();
+    DIAG.println("NBFM: TCP client refused (local TX)");
   }
   /* A new client always wins (2026-11-28: a PC script killed without a FIN left
    * the old socket 'connected' forever and every later run was refused). The
    * old one is dropped; if it was sending audio, the FG23 first gets its 1 s
    * of silence (state 4), then the new client is taken from fm_next. */
-  if (srv_fm.hasClient()) {
+  if (fm_srv_up && fm_src == 0 && srv_fm.hasClient()) {
     WiFiClient n = srv_fm.accept();
     if (fm_next) fm_next.stop();
     fm_next = n;
@@ -1559,6 +1576,13 @@ static void fm_tick(uint32_t now)
   }
   switch (fm_state) {
   case 1:                                            /* header lines, one per 300 ms */
+    if (fm_src) {
+      if (now - fm_t < 300u) break;
+      if (fm_stop_req) { nfm_play_stop(); fm_state = 4; fm_t = now - 1500u; break; }   /* nothing sent yet */
+      if (fm_hdr_i < fm_hdr_n) { cmdlink_send(fm_hdr[fm_hdr_i++]); fm_t = now; }
+      else { fm_fmt = 1; fm_state = 2; fm_t = now; DIAG.println("NBFM: local file, GO2"); }
+      break;
+    }
     if (!fm_cli.connected()) { fm_cli.stop(); fm_state = 0; break; }
     if (now - fm_t < 300u) break;
     while (fm_cli.available()) {
@@ -1583,6 +1607,36 @@ static void fm_tick(uint32_t now)
     break;
   case 3: {                                          /* audio: never block the loop */
     if (now - fm_t < 150u) break;                    /* FG23 enters audio mode (stops its stream) */
+    if (fm_src) {                                    /* local file: pace 16000 B/s ourselves */
+      int64_t tus = esp_timer_get_time();
+      if (!fm_t0_us) fm_t0_us = tus;
+      int64_t due = (tus - fm_t0_us) * (int64_t)NFM_BYTES_PER_S / 1000000 + NFM_BYTES_PER_S / 10u;
+      int32_t want = (int32_t)(due - (int64_t)fm_bytes);
+      int room = Serial1.availableForWrite();
+      if (want > room) want = room;
+      if (want > 512) want = 512;
+      want &= ~1;
+      if (want > 0) {
+        uint8_t buf[512];
+        uint32_t n = nfm_play_read(buf, (uint32_t)want) & ~1u;
+        if (n < (uint32_t)want && nfm_play_state() == NFMP_RUN && !fm_stop_req) {
+          for (; n < (uint32_t)want; n += 2) { buf[n] = 0x80; buf[n + 1] = 0x00; fm_under += 2; }   /* decoder late: silence keeps the carrier */
+        }
+        if (n) { Serial1.write(buf, n); fm_bytes += n; }
+      }
+      if (now - fm_log_ms >= 10000u) {
+        DIAG.printf("NBFM: local %lu s, %lu B, ring %lu B, underrun %lu B\n", (unsigned long)(fm_bytes / NFM_BYTES_PER_S),
+                    (unsigned long)fm_bytes, (unsigned long)nfm_play_avail(), (unsigned long)fm_under);
+        fm_log_ms = now;
+      }
+      if (fm_stop_req || (nfm_play_state() != NFMP_RUN && nfm_play_avail() == 0)) {
+        bool err = (nfm_play_state() == NFMP_ERR);
+        nfm_play_stop(); fm_state = 4; fm_t = now;
+        DIAG.printf("NBFM: local TX %s after %lu s%s%s\n", fm_stop_req ? "stopped" : "ended",
+                    (unsigned long)(fm_bytes / NFM_BYTES_PER_S), err ? ", decoder: " : "", err ? nfm_play_err() : "");
+      }
+      break;
+    }
     int room = Serial1.availableForWrite();
     int have = fm_cli.available();
     int n = room < have ? room : have;
@@ -1606,7 +1660,8 @@ static void fm_tick(uint32_t now)
   case 4:
     if (now - fm_t >= 1500u) {
       if (fm_fmt) { Serial1.updateBaudRate(CMDLINK_BAUD); fm_fmt = 0; }   /* the FG23 is back at 115200 by now */
-      s_fm_active = false; fm_state = 0; DIAG.println("NBFM: link released"); }
+      s_fm_active = false; fm_state = 0; DIAG.println("NBFM: link released");
+      if (fm_src) { fm_src = 0; fm_t0_us = 0; fm_stop_req = false; rm_after_tx(); } }
     break;
   default: break;
   }
@@ -1632,6 +1687,201 @@ static void fg23_stall_tick(uint32_t now)
   last_kick = now;
   DIAG.println("FG23: I/Q silent > 4 s -> SWD kick (FGINFO)");
   fg23_prog_cmd("FGINFO", Serial0);
+}
+
+/* ===================== Radio mode + standalone NFM TX (2026-12-03) =====
+ * Menu "3 RADIO MODE" / console RXMODE <m> [thr]:
+ *   0 I/Q SDR     FG23 streams I/Q (waterfall, APRS/CW demods, rtl_tcp, SpyServer)
+ *   1 ADS-B chip  FG23 Mode S monitor on 1090 MHz: AC4000 AD1 A1 AM<thr> AGA AX1
+ *   2 AIS chip    FG23 decodes AIS channel A itself: AC0 AD0 A1
+ *   3 AIS I/Q     dual-channel AIS on the ESP from the I/Q stream (AISIQ2)
+ * Each switch first takes the FG23 back to I/Q (AMS, A0), then sends the
+ * mode's lines with the gaps pb_am.py proved in the field, through
+ * console_dispatch (AISHW... = the same path as the scripts).
+ * Menu "4 NFM TX" / console NFMPLAY <file#> <pmr ch | kHz> <dBm> <ctcss dHz> <repeat>:
+ * an MP3 from LittleFS (nfm_play.h) as NBFM through fm_tick's local source;
+ * NFMSTOP ends it. The radio mode comes back after the transmission.
+ * Nothing transmits at boot: only an explicit NFMPLAY keys the carrier. */
+static void console_dispatch(const char *cmd);
+typedef struct { char line[24]; uint16_t gap_ms; } rm_step_t;
+static rm_step_t rm_q[16];
+static uint8_t   rm_n = 0, rm_i = 0;
+static uint32_t  rm_t = 0, rm_gap = 0;
+static int       rm_mode = 0, rm_thr = 10;            /* what was applied last */
+static int       rm_req = -1, rm_req_thr = 10;
+static uint32_t  rm_req_ms = 0;
+static const char *const RM_NAME[] = { "I/Q SDR", "ADS-B chip", "AIS chip", "AIS I/Q" };
+static uint32_t  nfm_freq_hz = 0;
+
+static void rm_push(const char *l, uint16_t gap)
+{
+  if (rm_n >= sizeof rm_q / sizeof rm_q[0]) return;
+  snprintf(rm_q[rm_n].line, sizeof rm_q[0].line, "%s", l);
+  rm_q[rm_n++].gap_ms = gap;
+}
+static void rm_reset(void) { rm_n = rm_i = 0; rm_gap = 0; rm_t = millis(); }
+
+static void rm_build(int m, int thr)
+{
+  char b[24];
+  rm_reset();
+  rm_push("AISBENCH 0", 200);
+  rm_push(">AMS", 300);                /* '>' = raw cmdlink line: Mode S monitor off */
+  rm_push(">A0", 1500);                /* on-chip off, the FG23 resumes its I/Q stream */
+  switch (m) {
+  case 1:
+    rm_push("AISHWC4000", 300); rm_push("AISHWD1", 300); rm_push("AISHW1", 3000);
+    snprintf(b, sizeof b, "AISHWM%d", thr); rm_push(b, 1000);
+    rm_push("AISHWGA", 300); rm_push("AISHWX1", 0);
+    break;
+  case 2: rm_push("AISHWC0", 300); rm_push("AISHWD0", 300); rm_push("AISHW1", 0); break;
+  case 3: rm_push("AISHWC0", 300); rm_push("AISHWD0", 300); rm_push("AISIQ2", 0); break;
+  default: rm_push("RMIQ", 0); break;
+  }
+  DIAG.printf("RXMODE: -> %s%s\n", RM_NAME[m], m == 1 ? " (ADS-B on-chip)" : "");
+}
+
+static void rm_after_tx(void)
+{
+  if (rm_mode != 0) rm_build(rm_mode, rm_thr);
+}
+
+static bool nfm_pending_go(void);
+static void rm_tick(uint32_t now)
+{
+  if (s_fm_active || fm_state != 0) return;
+  /* a mode request waits while an NFM start is queued (it would drop NFMGO) */
+  if (rm_req >= 0 && (int32_t)(now - rm_req_ms) >= 0 && !nfm_pending_go()) {
+    if (rm_req != rm_mode) rm_build(rm_req, rm_req_thr);
+    else if (rm_req == 1 && rm_req_thr != rm_thr) {                     /* ADS-B: only the threshold changed */
+      char b[24]; snprintf(b, sizeof b, "AISHWM%d", rm_req_thr);
+      if (rm_i >= rm_n) rm_reset();
+      rm_push(b, 0);
+    }                                                                   /* same mode again: nothing to do */
+    rm_mode = rm_req; rm_thr = rm_req_thr; rm_req = -1;
+  }
+  if (rm_i < rm_n && now - rm_t >= rm_gap) {
+    const char *l = rm_q[rm_i].line;
+    rm_gap = rm_q[rm_i].gap_ms; rm_i++; rm_t = now;
+    if (l[0] == '>') cmdlink_send(l + 1); else console_dispatch(l);
+  }
+}
+
+extern "C" void menu_host_rx_mode(int mode, int thr, bool boot)
+{
+  if (mode < 0 || mode > 3) return;
+  if (boot && mode == 0) { rm_mode = 0; rm_thr = thr; return; }   /* I/Q is what the FG23 boots into */
+  rm_req = mode; rm_req_thr = thr;
+  rm_req_ms = millis() + (boot ? 10000u : 1200u);   /* boot: let the stream come up; menu: debounce < > */
+}
+
+static bool dry_on = false;              /* NFMDRY running (below) */
+static bool nfm_pending_go(void)
+{
+  for (int i = rm_i; i < rm_n; i++) if (!strcmp(rm_q[i].line, "NFMGO")) return true;
+  return false;
+}
+
+static void nfm_cmd_play(const char *a)
+{
+  long f = 1, ch = 1, p = -40, c = 0, rep = 0;
+  sscanf(a, "%ld %ld %ld %ld %ld", &f, &ch, &p, &c, &rep);
+  if (fm_state != 0 || s_fm_active || nfm_pending_go() || dry_on) { DIAG.println("NFM: transmitter busy"); return; }
+  if (p < -40 || p > 20) { DIAG.println("NFM: power -40..20 dBm"); return; }
+  if (c != 0 && (c < 670 || c > 2541)) { DIAG.println("NFM: CTCSS 0 or 670..2541 (0.1 Hz)"); return; }
+  uint32_t hz;
+  if (ch >= 1 && ch <= 16) hz = 446006250u + (uint32_t)(ch - 1) * 12500u;      /* PMR446 */
+  else if (ch >= 400000 && ch <= 470000) hz = (uint32_t)ch * 1000u;            /* kHz, e.g. 433075 */
+  else { DIAG.println("NFM: channel 1..16 (PMR446) or 400000..470000 kHz"); return; }
+  if (!nfm_play_start((int)f - 1, rep != 0)) {
+    DIAG.printf("NFM: cannot play file %ld (%d on flash)%s%s\n", f, nfm_file_count(),
+                nfm_play_err()[0] ? ": " : "", nfm_play_err());
+    return;
+  }
+  nfm_freq_hz = hz;
+  fm_hdr_n = 0;
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "F%lu.%03lu", (unsigned long)(hz / 1000u), (unsigned long)(hz % 1000u));
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nd2500");             /* +-2.5 kHz peak, CTCSS included */
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nc%ld", c);
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nl350");              /* CTCSS deviation, Hz */
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Np%ld", p);
+  DIAG.printf("NFM: TX %s on %lu.%05lu MHz, %ld dBm, CTCSS %ld.%ld Hz%s\n", nfm_file_name((int)f - 1),
+              (unsigned long)(hz / 1000000u), (unsigned long)((hz % 1000000u) / 10u), p, c / 10, c % 10,
+              rep ? ", repeat" : "");
+  /* FG23 back to I/Q first (an on-chip mode would ignore 'N'); the decoder
+   * pre-fills its ring meanwhile */
+  rm_reset();
+  rm_push(">AMS", 300); rm_push(">A0", 1500); rm_push("NFMGO", 0);
+}
+
+/* NFMDRY <file#>: decode and drain at the real 16000 B/s like a transmission,
+ * but nothing goes to the FG23 - checks the decoder's speed (underruns) with
+ * the radio untouched. */
+static int64_t  dry_t0 = 0;
+static uint32_t dry_bytes = 0, dry_under = 0, dry_log = 0;
+static void nfm_dry_tick(uint32_t now)
+{
+  if (!dry_on) return;
+  int64_t tus = esp_timer_get_time();
+  if (!dry_t0) { dry_t0 = tus; dry_log = now; }
+  int64_t due = (tus - dry_t0) * (int64_t)NFM_BYTES_PER_S / 1000000 + NFM_BYTES_PER_S / 10u;
+  int32_t want = (int32_t)(due - (int64_t)dry_bytes);
+  if (want > 4096) want = 4096;
+  want &= ~1;
+  if (want > 0) {
+    uint8_t buf[512]; uint32_t got = 0;
+    while (got < (uint32_t)want) { uint32_t k = nfm_play_read(buf, (uint32_t)want - got > 512u ? 512u : (uint32_t)want - got); if (!k) break; got += k; }
+    if (got < (uint32_t)want && nfm_play_state() == NFMP_RUN && dry_t0 && tus - dry_t0 > 500000) dry_under += (uint32_t)want - got;
+    dry_bytes += (uint32_t)want;
+  }
+  if (now - dry_log >= 5000u) {
+    uint32_t dus, sus, el = (uint32_t)((tus - dry_t0) / 1000);
+    nfm_play_cpu(&dus, &sus);
+    DIAG.printf("NFMDRY: %lu s, ring %lu B, underrun %lu B, CPU mp3 %lu %% + dsp %lu %%, decoder stack free %u B\n",
+                (unsigned long)(dry_bytes / NFM_BYTES_PER_S), (unsigned long)nfm_play_avail(), (unsigned long)dry_under,
+                (unsigned long)(dus / 10u / (el ? el : 1)), (unsigned long)(sus / 10u / (el ? el : 1)),
+                (unsigned)uxTaskGetStackHighWaterMark(xTaskGetHandle("nfm_play")));
+    dry_log = now;
+  }
+  if (nfm_play_state() != NFMP_RUN && nfm_play_avail() == 0) {
+    DIAG.printf("NFMDRY: done after %lu s, underrun %lu B, decoder %s %s\n", (unsigned long)(dry_bytes / NFM_BYTES_PER_S),
+                (unsigned long)dry_under, nfm_play_state() == NFMP_ERR ? "ERROR" : "ok", nfm_play_err());
+    nfm_play_stop(); dry_on = false;
+  }
+}
+
+static void nfm_cmd_stop(void)
+{
+  if (dry_on) { nfm_play_stop(); DIAG.println("NFMDRY: stop"); return; }
+  if (fm_src == 1) { fm_stop_req = true; DIAG.println("NFM: stop requested"); return; }
+  if (nfm_pending_go()) { rm_reset(); nfm_play_stop(); rm_after_tx(); DIAG.println("NFM: start cancelled"); return; }
+  DIAG.println("NFM: not transmitting");
+}
+
+static void nfm_cmd_go(void)
+{
+  if (fm_state != 0 || s_fm_active) { nfm_play_stop(); DIAG.println("NFM: link busy, cancelled"); return; }
+  fm_src = 1; fm_hdr_i = 0; fm_state = 1; fm_t = millis() - 300u;
+  fm_stop_req = false; fm_under = 0; fm_t0_us = 0;
+}
+
+extern "C" void menu_host_nfm_status(char *b, int n)
+{
+  if (fm_src == 1) {
+    if (fm_state == 3) snprintf(b, n, "TX %lu:%02lu", (unsigned long)(fm_bytes / NFM_BYTES_PER_S / 60u),
+                                (unsigned long)(fm_bytes / NFM_BYTES_PER_S % 60u));
+    else snprintf(b, n, fm_state == 4 ? "ending" : "keying");
+  } else if (nfm_pending_go()) snprintf(b, n, "prepare");
+  else if (fm_state != 0) snprintf(b, n, "PC TX");
+  else if (nfm_play_err()[0]) snprintf(b, n, "ERR %s", nfm_play_err());
+  else snprintf(b, n, "idle");
+}
+
+extern "C" void menu_host_fg23_state(char *b, int n)
+{
+  const rs_info_t *r = rs_get();
+  if (rm_i < rm_n) snprintf(b, n, "switching");
+  else snprintf(b, n, "%s", rs_name(r->st));
 }
 
 #if SPY_ENABLE
@@ -2633,6 +2883,37 @@ static void console_dispatch(const char *cmd)
 #endif
   /* Mode switch without the buttons (field tests over TCP 2323) */
   if (!strcmp(cmd, "AISGO"))  { ui_set_mode(UI_PAGE_AIS);  return; }
+  /* Radio mode (menu 3) and standalone NFM TX (menu 4), see rm_tick / nfm_cmd_play */
+  if (!strncmp(cmd, "RXMODE", 6)) {
+    int m = -1, thr = rm_thr;
+    if (sscanf(cmd + 6, "%d %d", &m, &thr) >= 1 && m >= 0 && m <= 3) { rm_req = m; rm_req_thr = thr; rm_req_ms = millis(); }
+    else DIAG.printf("RXMODE <0 I/Q | 1 ADS-B chip | 2 AIS chip | 3 AIS I/Q> [ADS-B thr]  now: %s, thr %d\n", RM_NAME[rm_mode], rm_thr);
+    return;
+  }
+  if (!strcmp(cmd, "RMIQ")) {          /* last step of RXMODE 0: demods back from the AIS page, menu decimation */
+    if (ui_mode() == UI_PAGE_AIS) ui_set_mode(UI_PAGE_APRS);
+    menu_host_set_decim(menu_decim());
+    return;
+  }
+  if (!strncmp(cmd, "NFMPLAY", 7)) { nfm_cmd_play(cmd + 7); return; }
+  if (!strcmp(cmd, "NFMSTOP"))     { nfm_cmd_stop(); return; }
+  if (!strcmp(cmd, "NFMGO"))       { nfm_cmd_go(); return; }
+  if (!strncmp(cmd, "NFMRX ", 6))  { nfm_rx_begin(cmd + 6); return; }   /* tools/nfm_upload.py */
+  if (!strncmp(cmd, "NFMDRY", 6)) {
+    int f = atoi(cmd + 6);
+    if (dry_on || fm_src || nfm_pending_go()) { DIAG.println("NFMDRY: busy"); return; }
+    if (!nfm_play_start(f - 1, false)) { DIAG.printf("NFMDRY: cannot play file %d %s\n", f, nfm_play_err()); return; }
+    dry_on = true; dry_t0 = 0; dry_bytes = 0; dry_under = 0;
+    DIAG.printf("NFMDRY: %s, no RF\n", nfm_file_name(f - 1));
+    return;
+  }
+  if (!strcmp(cmd, "NFMLS")) {
+    DIAG.printf("NFM files (%d, %lu kB free), web: :%d\n", nfm_file_count(), (unsigned long)nfm_fs_free_k(), NFM_HTTP_PORT);
+    for (int i = 0; i < nfm_file_count(); i++)
+      DIAG.printf("  %2d  %-40s %7lu B  ~%lu:%02lu\n", i + 1, nfm_file_name(i), (unsigned long)nfm_file_size(i),
+                  (unsigned long)(nfm_file_secs(i) / 60u), (unsigned long)(nfm_file_secs(i) % 60u));
+    return;
+  }
   if (devid_cmd(cmd)) return;   /* SERIAL <id> / MFG <date> / ID */
   /* EXPERIMENTAL on-chip AIS: AISHW1 / AISHW2 / AISHW0 = FG23 A1 / A2 / A0
    * by hand; AISBENCH <min> = alternate I/Q and on-chip, AISBENCH 0 = stop */
@@ -2675,6 +2956,10 @@ static void bench_console_tick(void)
 {
   static char cmd[80];
   static uint8_t n = 0;
+  if (nfm_rx_active()) {              /* NFMRX: the console carries a binary MP3 upload */
+    for (int k = 0; k < 2048 && DIAG.available(); k++) nfm_rx_byte((uint8_t)DIAG.read());
+    return;
+  }
   while (DIAG.available()) {
     char c = (char)DIAG.read();
     if (c == '\n' || c == '\r') {
@@ -2768,7 +3053,12 @@ static void menu_decim_tick(uint32_t now)
   /* running = blocks are arriving. The old extra "< 2500 ms since the request"
    * made every request look like a running stream: 'i' then STARTED a stopped
    * stream and the 'i<R>' 150 ms later stopped it again (2026-11-25, AISIQ2). */
-  bool running = (cur_decim != 0) && s_last_blk_s > 1.0f;
+  /* 2026-12-03 (ID2 boot): the 2 s block-rate figure is still 0 right after
+   * the first header, so the FG23's autostarted stream looked stopped and the
+   * 'i8' meant as a start stopped it. radio_sm's last block time knows better. */
+  const rs_info_t *rsi = rs_get();
+  bool running = (cur_decim != 0) &&
+                 (s_last_blk_s > 1.0f || (rsi->st == RS_IQ && now - rsi->last_blk_ms < 1000u));
   if (cur_decim == 0 && (now - s_decim_pending_ms) < 5000u) return;   /* wait for the header */
   if (cur_decim == (uint32_t)s_decim_pending) { s_decim_pending = 0; return; }   /* already there: never toggle */
   snprintf(s_decim_start, sizeof s_decim_start, "i%ld", (long)s_decim_pending);
@@ -3206,6 +3496,7 @@ void setup()
   cw_rx_init();
   ais_mode_init();
   adsb_init();           /* FG23 Mode S aircraft table + tar1090/readsb JSON on :8080 */
+  nfm_play_init();       /* MP3 files for the NBFM TX on LittleFS; file server :8081 once WiFi is up */
 
   DIAG.println("Over USB (PC-side decoder + SPI loss measurement):");
   DIAG.println("   python usb_aprs_rx.py --period 1.131 --seconds 90");
@@ -3444,6 +3735,9 @@ void loop()
   menu_decim_start_tick(now);
   cmdlink_tick(now);
   fm_tick(now);
+  nfm_play_tick(now);
+  nfm_dry_tick(now);
+  rm_tick(now);
   fg23_stall_tick(now);
   usbhost_tick(now);
   usbhost_flush();          /* MSG1 blocks, only when a whole block fits (after flush_usb) */

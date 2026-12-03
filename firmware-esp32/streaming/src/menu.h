@@ -36,6 +36,13 @@ typedef struct {
   int32_t led_bright;    /* WS2812 peak brightness 0..255 (0 = off) */
   int32_t fft_idx;       /* 0 = 1024, 1 = 2048 */
   int32_t bl_pct;        /* backlight % (reserved, UI-M5) */
+  int32_t rx_mode;       /* 0 I/Q SDR, 1 ADS-B chip, 2 AIS chip, 3 AIS I/Q (main.cpp rm_tick) */
+  int32_t adsb_thr;      /* FG23 Mode S monitor threshold (AM<thr>) */
+  int32_t nfm_file;      /* NFM TX: file number, 1-based, in nfm_play's alphabetical list */
+  int32_t nfm_ch;        /* PMR446 channel 1..16 */
+  int32_t nfm_pwr;       /* dBm, -40 (FG23 minimum) .. 20 */
+  int32_t nfm_ctcss;     /* index into the CTCSS table, 0 = off */
+  int32_t nfm_rep;       /* repeat the file (2 s gap, carrier stays) */
 } menu_settings_t;
 
 extern const int32_t MENU_DECIM[];     /* 2,4,8,16,32 */
@@ -77,6 +84,9 @@ void menu_host_set_decim(int32_t R);                /* FG23 'i' semantics handle
 int32_t menu_decim(void);                           /* the menu's stream decimation R (the non-AIS modes use it) */
 bool menu_host_console(const char *line);           /* -> the console dispatcher (Lset…, Fset…, Bs…) */
 void menu_host_set_mode(int mode);                  /* 0/1, UI-M4 hooks here */
+void menu_host_rx_mode(int mode, int thr, bool boot); /* radio mode; boot = deferred, I/Q = no-op */
+void menu_host_nfm_status(char *b, int n);          /* "idle", "TX 1:23", ... */
+void menu_host_fg23_state(char *b, int n);          /* radio_sm state name */
 
 #ifdef __cplusplus
 }

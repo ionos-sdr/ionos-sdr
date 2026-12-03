@@ -17,6 +17,7 @@
 #include "nvs_flash.h"
 #include "devid.h"
 #include "nvs.h"
+#include "nfm_play.h"
 
 #ifndef MENU_OUT
 #define MENU_OUT Serial0
@@ -26,7 +27,10 @@ const int32_t MENU_DECIM[] = { 2, 4, 8, 16, 32 };
 const int     MENU_DECIM_N = 5;
 
 /* ===================== settings + NVS ================================= */
-static menu_settings_t s_set = { 0, 2, 433775, 3, 0, 100 };   /* defaults: standalone, R=8, LoRa-APRS, dim LED */
+/* defaults: standalone, R=8, LoRa-APRS, dim LED; I/Q mode, ADS-B thr 10;
+ * NFM TX: file 1, PMR ch 1, MINIMUM power, no CTCSS, once */
+#define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 0, 10, 1, 1, -40, 0, 0 }
+static menu_settings_t s_set = SET_DEFAULTS;
 static bool     s_nvs_dirty = false;
 static uint32_t s_nvs_dirty_ms = 0;
 
@@ -44,7 +48,21 @@ static void nvs_load(void)
   nvs_get_i32(h, "led",   &s_set.led_bright);
   nvs_get_i32(h, "fft",   &s_set.fft_idx);
   nvs_get_i32(h, "bl",    &s_set.bl_pct);
+  nvs_get_i32(h, "rxm",   &s_set.rx_mode);
+  nvs_get_i32(h, "athr",  &s_set.adsb_thr);
+  nvs_get_i32(h, "nf",    &s_set.nfm_file);
+  nvs_get_i32(h, "nch",   &s_set.nfm_ch);
+  nvs_get_i32(h, "npw",   &s_set.nfm_pwr);
+  nvs_get_i32(h, "nct",   &s_set.nfm_ctcss);
+  nvs_get_i32(h, "nrp",   &s_set.nfm_rep);
   nvs_close(h);
+  if (s_set.rx_mode < 0 || s_set.rx_mode > 3) s_set.rx_mode = 0;
+  if (s_set.adsb_thr < 4 || s_set.adsb_thr > 40) s_set.adsb_thr = 10;
+  if (s_set.nfm_file < 1 || s_set.nfm_file > 16) s_set.nfm_file = 1;
+  if (s_set.nfm_ch < 1 || s_set.nfm_ch > 16) s_set.nfm_ch = 1;
+  if (s_set.nfm_pwr < -40 || s_set.nfm_pwr > 20) s_set.nfm_pwr = -40;
+  if (s_set.nfm_ctcss < 0 || s_set.nfm_ctcss > 38) s_set.nfm_ctcss = 0;
+  s_set.nfm_rep = s_set.nfm_rep ? 1 : 0;
   if (s_set.decim_idx < 0 || s_set.decim_idx >= MENU_DECIM_N) s_set.decim_idx = 2;
   if (s_set.freq_khz < 100000 || s_set.freq_khz > 1000000) s_set.freq_khz = 433775;
   if (s_set.led_bright < 0 || s_set.led_bright > 255) s_set.led_bright = 3;
@@ -62,6 +80,13 @@ static void nvs_save(void)
   nvs_set_i32(h, "led",   s_set.led_bright);
   nvs_set_i32(h, "fft",   s_set.fft_idx);
   nvs_set_i32(h, "bl",    s_set.bl_pct);
+  nvs_set_i32(h, "rxm",   s_set.rx_mode);
+  nvs_set_i32(h, "athr",  s_set.adsb_thr);
+  nvs_set_i32(h, "nf",    s_set.nfm_file);
+  nvs_set_i32(h, "nch",   s_set.nfm_ch);
+  nvs_set_i32(h, "npw",   s_set.nfm_pwr);
+  nvs_set_i32(h, "nct",   s_set.nfm_ctcss);
+  nvs_set_i32(h, "nrp",   s_set.nfm_rep);
   nvs_commit(h);
   nvs_close(h);
   MENU_OUT.println("MENU: settings saved");
@@ -88,11 +113,31 @@ static void act_bench_stop(void)  { menu_host_console("B0"); }
 static void act_save(void)        { nvs_save(); s_nvs_dirty = false; }
 static void act_factory(void)
 {
-  s_set.mode = 0; s_set.decim_idx = 2; s_set.freq_khz = 433775;
-  s_set.led_bright = 3; s_set.fft_idx = 0; s_set.bl_pct = 100;
+  const menu_settings_t d = SET_DEFAULTS;
+  s_set = d;
   nvs_save();
   apply_led(); apply_fft(); apply_decim(); apply_freq(); apply_mode();
+  menu_host_rx_mode(0, s_set.adsb_thr, false);
 }
+
+/* ---- radio mode, NFM TX ---- */
+static void apply_rx(void) { menu_host_rx_mode((int)s_set.rx_mode, (int)s_set.adsb_thr, false); }
+/* PMR446 CTCSS codes 1..38, 0.1 Hz */
+static const int16_t CTCSS_DHZ[39] = { 0, 670, 719, 744, 770, 797, 825, 854, 885, 915, 948, 974, 1000, 1035,
+  1072, 1109, 1148, 1188, 1230, 1273, 1318, 1365, 1413, 1462, 1514, 1567, 1622, 1679, 1738, 1799, 1862,
+  1928, 2035, 2107, 2181, 2257, 2336, 2418, 2503 };
+static const char *const OPT_CTCSS[39] = { "off", "67.0", "71.9", "74.4", "77.0", "79.7", "82.5", "85.4",
+  "88.5", "91.5", "94.8", "97.4", "100.0", "103.5", "107.2", "110.9", "114.8", "118.8", "123.0", "127.3",
+  "131.8", "136.5", "141.3", "146.2", "151.4", "156.7", "162.2", "167.9", "173.8", "179.9", "186.2",
+  "192.8", "203.5", "210.7", "218.1", "225.7", "233.6", "241.8", "250.3" };
+static void act_nfm_start(void)
+{
+  char b[64];
+  snprintf(b, sizeof b, "NFMPLAY %ld %ld %ld %d %ld", (long)s_set.nfm_file, (long)s_set.nfm_ch,
+           (long)s_set.nfm_pwr, (int)CTCSS_DHZ[s_set.nfm_ctcss], (long)s_set.nfm_rep);
+  menu_host_console(b);
+}
+static void act_nfm_stop(void) { menu_host_console("NFMSTOP"); }
 
 /* ===================== item model ===================================== */
 typedef enum { MI_SUB, MI_VALUE, MI_ACTION, MI_ENUM, MI_INT, MI_BOOL } mi_type_t;
@@ -132,8 +177,20 @@ static const char *g_ip(char *b, int n)      { snprintf(b, n, "%s", s_info.ip ? 
 static const char *g_wrssi(char *b, int n)   { if (s_info.wifi_rssi == 0) snprintf(b, n, "down"); else snprintf(b, n, "%ddBm", s_info.wifi_rssi); return b; }
 static const char *g_rate(char *b, int n)    { snprintf(b, n, "%ldksps", (long)(400000 / MENU_DECIM[s_set.decim_idx] / 1000)); return b; }
 
+static const char *g_fg23(char *b, int n)    { menu_host_fg23_state(b, n); return b; }
+static const char *g_nfm_name(char *b, int n){ const char *f = nfm_file_name((int)s_set.nfm_file - 1); snprintf(b, n, "%s", f ? f : "(none)"); return b; }
+static const char *g_nfm_len(char *b, int n) { uint32_t s = nfm_file_secs((int)s_set.nfm_file - 1);
+                                               if (!nfm_file_name((int)s_set.nfm_file - 1)) snprintf(b, n, "-");
+                                               else snprintf(b, n, "%lu:%02lu", (unsigned long)(s / 60u), (unsigned long)(s % 60u)); return b; }
+static const char *g_nfm_cnt(char *b, int n) { snprintf(b, n, "%d", nfm_file_count()); return b; }
+static const char *g_nfm_freq(char *b, int n){ uint32_t hz = 446006250u + (uint32_t)(s_set.nfm_ch - 1) * 12500u;
+                                               snprintf(b, n, "%lu.%05lu", (unsigned long)(hz / 1000000u), (unsigned long)((hz % 1000000u) / 10u)); return b; }
+static const char *g_nfm_st(char *b, int n)  { menu_host_nfm_status(b, n); return b; }
+static const char *g_nfm_web(char *b, int n) { snprintf(b, n, ":%d %luk", NFM_HTTP_PORT, (unsigned long)nfm_fs_free_k()); return b; }
+
 /* ---- enum option tables ---- */
 static const char *const OPT_MODE[]  = { "STANDALONE", "USB" };
+static const char *const OPT_RX[]    = { "I/Q SDR", "ADS-B chip", "AIS chip", "AIS I/Q" };
 static const char *const OPT_DECIM[] = { "2", "4", "8", "16", "32" };
 static const char *const OPT_FFT[]   = { "1024", "2048" };
 
@@ -180,11 +237,33 @@ static const mi_t M_SYS[] = {
   { "Save now",   MI_ACTION, NULL, 0, NULL, act_save },
   { "Factory reset", MI_ACTION, NULL, 0, NULL, act_factory },
 };
+static const mi_t M_RADIO[] = {
+  { "Mode",      MI_ENUM,  NULL, 0, NULL, apply_rx, &s_set.rx_mode,  OPT_RX, 4 },
+  { "ADS-B thr", MI_INT,   NULL, 0, NULL, apply_rx, &s_set.adsb_thr, NULL, 0, 4, 40, 1, 5 },
+  { "FG23",      MI_VALUE, NULL, 0, g_fg23 },
+};
+static const mi_t M_NFM[] = {
+  { "File #",    MI_INT,   NULL, 0, NULL, NULL, &s_set.nfm_file,  NULL, 0, 1, NFM_MAX_FILES, 1, 4 },
+  { "Name",      MI_VALUE, NULL, 0, g_nfm_name },
+  { "Length",    MI_VALUE, NULL, 0, g_nfm_len },
+  { "PMR ch",    MI_INT,   NULL, 0, NULL, NULL, &s_set.nfm_ch,    NULL, 0, 1, 16, 1, 4 },
+  { "MHz",       MI_VALUE, NULL, 0, g_nfm_freq },
+  { "Power dBm", MI_INT,   NULL, 0, NULL, NULL, &s_set.nfm_pwr,   NULL, 0, -40, 20, 1, 5 },
+  { "CTCSS Hz",  MI_ENUM,  NULL, 0, NULL, NULL, &s_set.nfm_ctcss, OPT_CTCSS, 39 },
+  { "Repeat",    MI_BOOL,  NULL, 0, NULL, NULL, &s_set.nfm_rep },
+  { "Start TX",  MI_ACTION, NULL, 0, NULL, act_nfm_start },
+  { "Stop TX",   MI_ACTION, NULL, 0, NULL, act_nfm_stop },
+  { "Status",    MI_VALUE, NULL, 0, g_nfm_st },
+  { "Files",     MI_VALUE, NULL, 0, g_nfm_cnt },
+  { "Web",       MI_VALUE, NULL, 0, g_nfm_web },
+};
 static const mi_t M_MAIN[] = {
-  { "1 INFO",       MI_SUB, M_INFO, (int)(sizeof M_INFO / sizeof M_INFO[0]) },
-  { "2 WIFI",       MI_SUB, M_WIFI, (int)(sizeof M_WIFI / sizeof M_WIFI[0]) },
-  { "3 SDR CONFIG", MI_SUB, M_SDR,  (int)(sizeof M_SDR  / sizeof M_SDR[0])  },
-  { "4 SYSTEM",     MI_SUB, M_SYS,  (int)(sizeof M_SYS  / sizeof M_SYS[0])  },
+  { "1 INFO",       MI_SUB, M_INFO,  (int)(sizeof M_INFO  / sizeof M_INFO[0])  },
+  { "2 WIFI",       MI_SUB, M_WIFI,  (int)(sizeof M_WIFI  / sizeof M_WIFI[0])  },
+  { "3 RADIO MODE", MI_SUB, M_RADIO, (int)(sizeof M_RADIO / sizeof M_RADIO[0]) },
+  { "4 NFM TX",     MI_SUB, M_NFM,   (int)(sizeof M_NFM   / sizeof M_NFM[0])   },
+  { "5 SDR CONFIG", MI_SUB, M_SDR,   (int)(sizeof M_SDR   / sizeof M_SDR[0])   },
+  { "6 SYSTEM",     MI_SUB, M_SYS,   (int)(sizeof M_SYS   / sizeof M_SYS[0])   },
 };
 
 /* ===================== navigation state =============================== */
@@ -275,6 +354,7 @@ void menu_apply_boot(void)
   apply_decim();
   apply_freq();
   apply_mode();
+  menu_host_rx_mode((int)s_set.rx_mode, (int)s_set.adsb_thr, true);   /* deferred 10 s; never transmits */
 }
 
 bool menu_is_open(void) { return s_depth >= 0; }
