@@ -452,6 +452,7 @@ void menu_tick(uint32_t now)
 {
   if (s_nvs_dirty && now - s_nvs_dirty_ms >= 2000) { nvs_save(); s_nvs_dirty = false; }
   if (s_depth < 0) return;
+  if (menu_host_busy()) s_last_key_ms = now;   /* NFM TX: stay on the menu (Status), 30 s more after it */
   if (now - s_last_key_ms >= MENU_IDLE_MS) { MENU_OUT.println("MENU: idle close"); menu_close(); return; }
   if (s_has_values && now - s_info_ms >= 1000) {
     info_refresh(now);

@@ -87,6 +87,7 @@ void menu_host_set_mode(int mode);                  /* 0/1, UI-M4 hooks here */
 void menu_host_rx_mode(int mode, int thr, bool boot); /* radio mode; boot = deferred, I/Q = no-op */
 void menu_host_nfm_status(char *b, int n);          /* "idle", "TX 1:23", ... */
 void menu_host_fg23_state(char *b, int n);          /* radio_sm state name */
+bool menu_host_busy(void);                          /* NFM TX running: the menu does not idle-close */
 
 #ifdef __cplusplus
 }

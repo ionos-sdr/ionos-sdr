@@ -1542,6 +1542,7 @@ static uint8_t  fm_hdr_n = 0, fm_hdr_i = 0;
 static int64_t  fm_t0_us = 0;
 static uint32_t fm_under = 0;            /* local: silence bytes sent because the decoder lagged */
 static bool     fm_stop_req = false;
+static bool     fm_noN = false;          /* last local TX: the FG23 ignored 'N2' */
 static void     rm_after_tx(void);
 
 static void fm_tick(uint32_t now)
@@ -1608,6 +1609,13 @@ static void fm_tick(uint32_t now)
   case 3: {                                          /* audio: never block the loop */
     if (now - fm_t < 150u) break;                    /* FG23 enters audio mode (stops its stream) */
     if (fm_src) {                                    /* local file: pace 16000 B/s ourselves */
+      /* 'N2' must silence the FG23's I/Q stream. Blocks still arriving 1.2 s
+       * later = the FG23 runs a firmware without NBFM (ID2, 2026-12-03: the
+       * menu showed "TX" for 40 s and nothing went out). */
+      if (!fm_stop_req && now - fm_t > 1200u && now - fm_t < 3000u && now - rs_get()->last_blk_ms < 300u) {
+        fm_noN = true; fm_stop_req = true;
+        DIAG.println("NBFM: FG23 still streams I/Q after N2 - no NBFM in its firmware? Stopping.");
+      }
       int64_t tus = esp_timer_get_time();
       if (!fm_t0_us) fm_t0_us = tus;
       int64_t due = (tus - fm_t0_us) * (int64_t)NFM_BYTES_PER_S / 1000000 + NFM_BYTES_PER_S / 10u;
@@ -1862,7 +1870,7 @@ static void nfm_cmd_go(void)
 {
   if (fm_state != 0 || s_fm_active) { nfm_play_stop(); DIAG.println("NFM: link busy, cancelled"); return; }
   fm_src = 1; fm_hdr_i = 0; fm_state = 1; fm_t = millis() - 300u;
-  fm_stop_req = false; fm_under = 0; fm_t0_us = 0;
+  fm_stop_req = false; fm_under = 0; fm_t0_us = 0; fm_noN = false;
 }
 
 extern "C" void menu_host_nfm_status(char *b, int n)
@@ -1873,9 +1881,12 @@ extern "C" void menu_host_nfm_status(char *b, int n)
     else snprintf(b, n, fm_state == 4 ? "ending" : "keying");
   } else if (nfm_pending_go()) snprintf(b, n, "prepare");
   else if (fm_state != 0) snprintf(b, n, "PC TX");
+  else if (fm_noN) snprintf(b, n, "FG23 noNBFM");
   else if (nfm_play_err()[0]) snprintf(b, n, "ERR %s", nfm_play_err());
   else snprintf(b, n, "idle");
 }
+
+extern "C" bool menu_host_busy(void) { return fm_src == 1 || nfm_pending_go() || dry_on; }
 
 extern "C" void menu_host_fg23_state(char *b, int n)
 {

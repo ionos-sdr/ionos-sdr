@@ -210,7 +210,10 @@ static void play_task(void *)
 {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    s_dsp = (nfm_dsp_t *)heap_caps_malloc(sizeof *s_dsp, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    /* internal only with room to spare: lwIP/WiFi need it (ID2 saw 2.4 kB min free during a TX) */
+    s_dsp = NULL;
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > 16384u + sizeof *s_dsp)
+      s_dsp = (nfm_dsp_t *)heap_caps_malloc(sizeof *s_dsp, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!s_dsp) s_dsp = (nfm_dsp_t *)heap_caps_malloc(sizeof *s_dsp, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_dsp) { snprintf(s_err, sizeof s_err, "no memory"); s_state = NFMP_ERR; continue; }
     memset(s_dsp, 0, sizeof *s_dsp);
