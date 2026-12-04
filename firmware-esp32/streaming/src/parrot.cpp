@@ -91,7 +91,8 @@ bool parrot_on(void) { return s_on; }
 static bool rx_reset(void)
 {
   if (!s_rec) s_rec = (int16_t *)heap_caps_malloc(sizeof(int16_t) * REC_MAX, MALLOC_CAP_SPIRAM);
-  if (!s_dsp) s_dsp = (nfm_dsp_t *)heap_caps_malloc(sizeof *s_dsp, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  /* calloc: the fs_in test below must not free() garbage pointers of a fresh block */
+  if (!s_dsp) s_dsp = (nfm_dsp_t *)heap_caps_calloc(1, sizeof *s_dsp, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!s_rec || !s_dsp) return false;
   if (s_dsp->fs_in) nfm_dsp_free(s_dsp);
   memset(s_dsp, 0, sizeof *s_dsp);
