@@ -48,6 +48,9 @@ typedef struct {
 
 /* Returns 0 on success. drive_db: gain in front of the limiter (pmr_tx.py: 6). */
 int  nfm_dsp_init(nfm_dsp_t *d, uint32_t fs_in, float drive_db);
+/* preemph 0: no 750 us pre-emphasis (audio that is pre-emphasised already,
+ * e.g. an FM discriminator output re-transmitted by the parrot) */
+int  nfm_dsp_init2(nfm_dsp_t *d, uint32_t fs_in, float drive_db, int preemph);
 void nfm_dsp_free(nfm_dsp_t *d);
 /* Feed n mono samples (int16 scale), get up to max 8 kHz output samples
  * as 14-bit values (-8191..8191). Returns the number written. n must be

@@ -23,6 +23,7 @@
 #define NFM_HTTP_PORT  8081
 #define NFM_MAX_FILES  16
 #define NFM_BYTES_PER_S 16000u      /* 8000 samples/s x 2 link bytes */
+#define NFM_MAX_JOBS   8
 
 typedef enum { NFMP_IDLE = 0, NFMP_RUN, NFMP_DONE, NFMP_ERR } nfmp_state_t;
 
@@ -38,6 +39,17 @@ uint32_t     nfm_file_secs(int i);                 /* estimate from the first fr
 uint32_t     nfm_fs_free_k(void);
 bool         nfm_play_start(int i, bool repeat);   /* decoder starts filling the ring */
 void         nfm_play_stop(void);                  /* ring emptied, decoder ends */
+/* A transmission as a sequence (parrot: beep, the recording, an ID).
+ * Tones and PCM go straight to the link: amplitude 8191 = the full Nd
+ * deviation; PCM = 8 kHz 14-bit samples ready for 'N2' (kept by the caller
+ * until the TX ends). MP3 files run through the audio chain. */
+void         nfm_seq_clear(void);
+bool         nfm_seq_file(int i);
+bool         nfm_seq_pcm(const int16_t *p, int32_t n);
+bool         nfm_seq_tone(int32_t hz, int32_t ms, int32_t amp);
+bool         nfm_seq_silence(int32_t ms);
+bool         nfm_seq_morse(const char *text, int32_t wpm, int32_t hz);
+bool         nfm_seq_start(bool repeat);
 nfmp_state_t nfm_play_state(void);                 /* DONE = file over, ring may still hold audio */
 uint32_t     nfm_play_avail(void);                 /* bytes ready */
 uint32_t     nfm_play_read(uint8_t *dst, uint32_t max);

@@ -72,7 +72,9 @@ int nfm_bp_design(float *h, int ntaps)
 #include "nfm_bp_taps.h"
 #endif
 
-int nfm_dsp_init(nfm_dsp_t *d, uint32_t fs_in, float drive_db)
+int nfm_dsp_init(nfm_dsp_t *d, uint32_t fs_in, float drive_db) { return nfm_dsp_init2(d, fs_in, drive_db, 1); }
+
+int nfm_dsp_init2(nfm_dsp_t *d, uint32_t fs_in, float drive_db, int preemph)
 {
   memset(d, 0, sizeof *d);
   if (fs_in < 8000 || fs_in > 48000) return -1;
@@ -112,8 +114,8 @@ int nfm_dsp_init(nfm_dsp_t *d, uint32_t fs_in, float drive_db)
 #endif
   double a = exp(-1.0 / (750e-6 * NFM_FS_OUT));
   double re = 1.0 - a * cos(2.0 * M_PI * 1000.0 / NFM_FS_OUT), im = a * sin(2.0 * M_PI * 1000.0 / NFM_FS_OUT);
-  d->pa = (float)a;
-  d->pg = (float)(1.0 / sqrt(re * re + im * im));
+  d->pa = preemph ? (float)a : 0.0f;                 /* 0: flat (already pre-emphasised audio, parrot) */
+  d->pg = preemph ? (float)(1.0 / sqrt(re * re + im * im)) : 1.0f;
   d->drive = powf(10.0f, drive_db / 20.0f);
   d->env = 1e-3f;
   d->rel = expf(-1.0f / NFM_FS_OUT);

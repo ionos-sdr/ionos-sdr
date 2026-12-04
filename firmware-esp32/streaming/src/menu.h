@@ -44,6 +44,11 @@ typedef struct {
   int32_t nfm_ctcss;     /* index into the CTCSS table, 0 = off */
   int32_t nfm_rep;       /* repeat the file (2 s gap, carrier stays) */
   int32_t nfm_trim;      /* NFM TX carrier trim, Hz, per board (ID2 2026-12-04: -4.9 kHz @446 MHz -> +4900) */
+  int32_t par_sq;        /* parrot squelch: dB above the tracked noise floor */
+  int32_t par_beep;      /* parrot: courtesy beep before the replay */
+  int32_t par_id;        /* parrot ID: 0 off, 1 Morse, 2 MP3, 3 both */
+  int32_t par_idfile;    /* parrot ID MP3: NFM file number */
+  int32_t par_idmin;     /* parrot ID at most every N minutes, 0 = with every reply */
 } menu_settings_t;
 
 void menu_set_nfm_trim(int32_t hz);    /* console NFMTRIM: set + save */
@@ -92,6 +97,8 @@ void menu_host_nfm_status(char *b, int n);          /* "idle", "TX 1:23", ... */
 void menu_host_fg23_state(char *b, int n);          /* radio_sm state name */
 bool menu_host_busy(void);                          /* NFM TX running: the menu does not idle-close */
 bool menu_host_nfm_live(void);                      /* a local NFM TX is on (or being keyed) */
+void menu_host_parrot(int on);                      /* parrot on/off (never stored: off at boot) */
+int  menu_ctcss_dhz(int idx);                       /* CTCSS table: 0.1 Hz, 0 = off */
 void menu_host_nfm_restart(const char *nfmplay, uint32_t delay_ms);  /* re-key with these settings */
 
 #ifdef __cplusplus

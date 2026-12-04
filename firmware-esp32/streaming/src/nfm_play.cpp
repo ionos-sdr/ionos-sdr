@@ -127,6 +127,13 @@ static TaskHandle_t          s_task = NULL;
 static volatile nfmp_state_t s_state = NFMP_IDLE;
 static volatile bool         s_stop = false, s_repeat = false;
 static char                  s_err[48] = "";
+/* A transmission is a sequence of jobs (parrot: beep + recording + ID). */
+typedef enum { J_FILE, J_PCM, J_TONE, J_SIL, J_MORSE } job_kind_t;
+typedef struct { job_kind_t k; int32_t a, b, c; const int16_t *pcm; char txt[24]; } nfm_job_t;
+static nfm_job_t      s_jobs[NFM_MAX_JOBS];
+static int            s_njobs = 0;
+static volatile int   s_open_req = -1;                /* file index the loop task must open */
+static volatile bool  s_open_ok = false;
 typedef struct {
   mp3dec_t  dec;
   uint8_t   lin[LIN_BYTES];
@@ -206,6 +213,74 @@ static bool play_once(void)
   return true;
 }
 
+/* generated audio straight into the ring (no audio chain: a tone's amplitude
+ * is its deviation, 8191 = Nd) */
+static bool gen_tone(int32_t hz, int32_t ms, int32_t amp)
+{
+  static int16_t buf[256];
+  int32_t n = ms * 8, ramp = 40;                                    /* 5 ms raised-cosine edges */
+  float ph = 0.0f, dph = 2.0f * 3.14159265f * (float)hz / 8000.0f;
+  for (int32_t i = 0; i < n;) {
+    int k = 0;
+    for (; k < 256 && i < n; k++, i++) {
+      float e = 1.0f;
+      if (i < ramp) e = 0.5f - 0.5f * cosf(3.14159265f * i / ramp);
+      else if (i > n - ramp) e = 0.5f - 0.5f * cosf(3.14159265f * (n - i) / ramp);
+      buf[k] = hz ? (int16_t)(amp * e * sinf(ph)) : 0;
+      ph += dph; if (ph > 6.2831853f) ph -= 6.2831853f;
+    }
+    if (!ring_put(buf, k)) return false;
+  }
+  return true;
+}
+
+static const char *morse_code(char c)
+{
+  static const char *const A[26] = { ".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....", "..", ".---", "-.-",
+    ".-..", "--", "-.", "---", ".--.", "--.-", ".-.", "...", "-", "..-", "...-", ".--", "-..-", "-.--", "--.." };
+  static const char *const D[10] = { "-----", ".----", "..---", "...--", "....-", ".....", "-....", "--...", "---..", "----." };
+  if (c >= 'a' && c <= 'z') c -= 32;
+  if (c >= 'A' && c <= 'Z') return A[c - 'A'];
+  if (c >= '0' && c <= '9') return D[c - '0'];
+  if (c == '/') return "-..-.";
+  return NULL;
+}
+
+/* PARIS timing: dot = 1200 / wpm ms */
+static bool gen_morse(const char *t, int32_t wpm, int32_t hz)
+{
+  int32_t dot = 1200 / (wpm > 4 ? wpm : 4), amp = 4000;            /* ~1.2 kHz deviation */
+  for (; *t; t++) {
+    if (*t == ' ') { if (!gen_tone(0, 4 * dot, 0)) return false; continue; }
+    const char *m = morse_code(*t);
+    if (!m) continue;
+    for (; *m; m++) {
+      if (!gen_tone(hz, *m == '.' ? dot : 3 * dot, amp)) return false;
+      if (!gen_tone(0, dot, 0)) return false;
+    }
+    if (!gen_tone(0, 2 * dot, 0)) return false;                    /* 3 dots between letters */
+  }
+  return true;
+}
+
+static bool job_file(int idx)
+{
+  s_open_ok = false; s_open_req = idx;                              /* the loop task opens it */
+  while (s_open_req >= 0) { if (s_stop) return false; vTaskDelay(pdMS_TO_TICKS(5)); }
+  if (!s_open_ok) { snprintf(s_err, sizeof s_err, "open file #%d", idx + 1); return false; }
+  nfm_dsp_free(s_dsp); memset(s_dsp, 0, sizeof *s_dsp);           /* the next file may have another rate */
+  return play_once();
+}
+
+static bool job_pcm(const int16_t *p, int32_t n)
+{
+  for (int32_t i = 0; i < n; i += 512) {
+    int k = (n - i) > 512 ? 512 : (int)(n - i);
+    if (!ring_put(p + i, k)) return false;
+  }
+  return true;
+}
+
 static void play_task(void *)
 {
   for (;;) {
@@ -217,15 +292,23 @@ static void play_task(void *)
     if (!s_dsp) s_dsp = (nfm_dsp_t *)heap_caps_malloc(sizeof *s_dsp, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_dsp) { snprintf(s_err, sizeof s_err, "no memory"); s_state = NFMP_ERR; continue; }
     memset(s_dsp, 0, sizeof *s_dsp);
-    bool ok;
+    bool ok = true;
     for (;;) {
-      ok = play_once();
+      for (int j = 0; j < s_njobs && ok && !s_stop; j++) {
+        const nfm_job_t *J = &s_jobs[j];
+        switch (J->k) {
+        case J_FILE:  ok = job_file(J->a); break;
+        case J_PCM:   ok = job_pcm(J->pcm, J->a); break;
+        case J_TONE:  ok = gen_tone(J->a, J->b, J->c); break;
+        case J_SIL:   ok = gen_tone(0, J->a, 0); break;
+        case J_MORSE: ok = gen_morse(J->txt, J->a, J->b); break;
+        }
+      }
       if (!ok || !s_repeat || s_stop) break;
-      static const int16_t z[400] = { 0 };
-      for (uint32_t i = 0; i < GAP_S * 20u && !s_stop; i++) ring_put(z, 400);
-      s_rewind = true;                                              /* the loop task seeks to 0 */
-      while (s_rewind && !s_stop) vTaskDelay(pdMS_TO_TICKS(10));
+      ok = gen_tone(0, GAP_S * 1000, 0);                            /* repeat: silence, carrier stays */
     }
+    if (s_stop) ok = true;
+    s_open_req = -2;                                                /* the loop task closes the file */
     nfm_dsp_free(s_dsp); free(s_dsp); s_dsp = NULL;
     bool stopped = s_stop;
     if (stopped) s_rd = s_wr;
@@ -234,23 +317,44 @@ static void play_task(void *)
   }
 }
 
-bool nfm_play_start(int i, bool repeat)
+/* ---- sequence building (main loop) ---- */
+void nfm_seq_clear(void) { if (s_state != NFMP_RUN) s_njobs = 0; }
+static nfm_job_t *seq_add(job_kind_t k)
 {
-  const char *nm = nfm_file_name(i);
-  if (!s_ring || !s_mp3 || !s_ws || s_state == NFMP_RUN) { snprintf(s_err, sizeof s_err, "busy or no memory"); return false; }
-  if (!nm) { snprintf(s_err, sizeof s_err, "no file #%d", i + 1); return false; }
+  if (s_state == NFMP_RUN || s_njobs >= NFM_MAX_JOBS) return NULL;
+  nfm_job_t *J = &s_jobs[s_njobs++]; memset(J, 0, sizeof *J); J->k = k; return J;
+}
+bool nfm_seq_file(int i)                      { nfm_job_t *J = nfm_file_name(i) ? seq_add(J_FILE) : NULL; if (J) J->a = i; return J; }
+bool nfm_seq_pcm(const int16_t *p, int32_t n) { nfm_job_t *J = seq_add(J_PCM); if (J) { J->pcm = p; J->a = n; } return J; }
+bool nfm_seq_tone(int32_t hz, int32_t ms, int32_t amp) { nfm_job_t *J = seq_add(J_TONE); if (J) { J->a = hz; J->b = ms; J->c = amp; } return J; }
+bool nfm_seq_silence(int32_t ms)              { nfm_job_t *J = seq_add(J_SIL); if (J) J->a = ms; return J; }
+bool nfm_seq_morse(const char *t, int32_t wpm, int32_t hz)
+{
+  nfm_job_t *J = seq_add(J_MORSE);
+  if (J) { snprintf(J->txt, sizeof J->txt, "%s", t); J->a = wpm; J->b = hz; }
+  return J;
+}
+
+bool nfm_seq_start(bool repeat)
+{
+  if (!s_ring || !s_mp3 || !s_ws || s_state == NFMP_RUN || !s_njobs) { snprintf(s_err, sizeof s_err, "busy, empty or no memory"); return false; }
   if (!s_task &&
       xTaskCreatePinnedToCoreWithCaps(play_task, "nfm_play", 24576, NULL, 3, &s_task, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
     snprintf(s_err, sizeof s_err, "task"); return false; }
-  char path[64]; snprintf(path, sizeof path, NFM_DIR "/%s", nm);
-  if (s_file) s_file.close();
-  s_file = LittleFS.open(path, "r");
-  if (!s_file) { snprintf(s_err, sizeof s_err, "open %s", nm); return false; }
-  s_err[0] = 0; s_stop = false; s_repeat = repeat; s_feof = false; s_rewind = false;
+  s_err[0] = 0; s_stop = false; s_repeat = repeat; s_feof = false; s_rewind = false; s_open_req = -1;
   s_rd = 0; s_wr = 0; s_mr = 0; s_mw = 0; s_us_dec = 0; s_us_dsp = 0;
   s_state = NFMP_RUN;
   xTaskNotifyGive(s_task);
   return true;
+}
+
+bool nfm_play_start(int i, bool repeat)
+{
+  if (!nfm_file_name(i)) { snprintf(s_err, sizeof s_err, "no file #%d", i + 1); return false; }
+  if (s_state == NFMP_RUN) { snprintf(s_err, sizeof s_err, "busy"); return false; }
+  nfm_seq_clear();
+  nfm_seq_file(i);
+  return nfm_seq_start(repeat);
 }
 
 void nfm_play_stop(void)
@@ -262,9 +366,20 @@ void nfm_play_stop(void)
 /* main loop: file -> MP3 ring (flash reads need an internal stack) */
 static void reader_tick(void)
 {
+  int rq = s_open_req;
+  if (rq == -2) { if (s_file) s_file.close(); s_open_req = -1; return; }
+  if (rq >= 0) {
+    if (s_file) s_file.close();
+    const char *nm = nfm_file_name(rq);
+    if (nm) { char path[64]; snprintf(path, sizeof path, NFM_DIR "/%s", nm); s_file = LittleFS.open(path, "r"); }
+    s_mr = 0; s_mw = 0; s_feof = false;
+    s_open_ok = nm && s_file;
+    __sync_synchronize();
+    s_open_req = -1;
+    return;
+  }
   if (!s_file) return;
   if (s_state != NFMP_RUN) { s_file.close(); return; }
-  if (s_rewind) { s_file.seek(0); s_feof = false; s_rewind = false; }
   for (int k = 0; k < 2 && !s_feof; k++) {                         /* <= 8 KB per loop pass */
     uint32_t room = MP3R_BYTES - (s_mw - s_mr);
     if (room < 4096u) break;

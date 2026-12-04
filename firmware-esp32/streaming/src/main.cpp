@@ -310,6 +310,7 @@
 #include "ais_mode.h"       /* AIS receiver, NMEA on TCP 10110 */
 #include "adsb_esp.h"       /* ADS-B: aircraft table, tar1090/readsb JSON on :8080 */
 #include "nfm_play.h"       /* NBFM TX from MP3 files on LittleFS, file server on :8081 */
+#include "parrot.h"         /* PMR parrot: simplex store-and-forward (menu 5) */
 #define MAP_META_ONLY
 #include "map_data.h"       /* TFT base maps: MAP_LAT0/LON0, MAP_LEVELS (zoom choice in view_adsb) */
 #include "radio_sm.h"       /* the FG23's state from its blocks (docs/radio-state-machine.md) */
@@ -1793,6 +1794,54 @@ static bool nfm_pending_go(void)
   return false;
 }
 
+/* Key the TX for the sequence nfm_play already runs: header lines (F with the
+ * trim, Nd, Nc, Nl, Np), then 'N2'. prep: take the FG23 out of any on-chip
+ * mode first (AMS, A0 + 1.5 s); the parrot skips it (the FG23 streams I/Q). */
+static void nfm_key(uint32_t hz, long p, long c, bool prep)
+{
+  nfm_freq_hz = hz;
+  fm_hdr_n = 0;
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "F%lu.%03lu", (unsigned long)(hz / 1000u), (unsigned long)(hz % 1000u));
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nd2500");             /* +-2.5 kHz peak, CTCSS included */
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nc%ld", c);
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nl350");              /* CTCSS deviation, Hz */
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Np%ld", p);
+  DIAG.printf("NFM: key %lu.%05lu MHz, %ld dBm, CTCSS %ld.%ld Hz\n",
+              (unsigned long)(hz / 1000000u), (unsigned long)((hz % 1000000u) / 10u), p, c / 10, c % 10);
+  rm_reset();
+  if (prep) { rm_push(">AMS", 300); rm_push(">A0", 1500); }
+  rm_push("NFMGO", 0);
+}
+
+/* the NFM TX settings of menu 4 -> carrier Hz (with the trim), dBm, CTCSS 0.1 Hz */
+static uint32_t nfm_menu_hz(void)
+{
+  const menu_settings_t *m = menu_settings();
+  return (uint32_t)((int32_t)(446006250u + (uint32_t)(m->nfm_ch - 1) * 12500u) + m->nfm_trim);
+}
+
+extern "C" bool parrot_host_key(void)
+{
+  const menu_settings_t *m = menu_settings();
+  if (fm_state != 0 || s_fm_active || nfm_pending_go() || dry_on) return false;
+  nfm_key(nfm_menu_hz(), m->nfm_pwr, menu_ctcss_dhz((int)m->nfm_ctcss), false);
+  return true;
+}
+extern "C" bool parrot_host_tx_idle(void)
+{
+  return fm_state == 0 && !s_fm_active && !nfm_pending_go() && fm_src == 0 && !dry_on && !nfm_rs_on;
+}
+extern "C" void parrot_host_tune(void)
+{
+  uint32_t hz = nfm_menu_hz();
+  char b[24];
+  if (rm_mode != 0) { rm_req = 0; rm_req_ms = millis(); }           /* on-chip -> I/Q */
+  snprintf(b, sizeof b, "F%lu.%03lu", (unsigned long)(hz / 1000u), (unsigned long)(hz % 1000u));
+  cmdlink_send(b);
+  if (cur_decim != 8u) menu_host_set_decim(8);                       /* 50 ksps */
+}
+extern "C" void menu_host_parrot(int on) { parrot_enable(on != 0); }
+
 static void nfm_cmd_play(const char *a)
 {
   long f = 1, ch = 1, p = -40, c = 0, rep = 0;
@@ -1810,20 +1859,8 @@ static void nfm_cmd_play(const char *a)
                 nfm_play_err()[0] ? ": " : "", nfm_play_err());
     return;
   }
-  nfm_freq_hz = hz;
-  fm_hdr_n = 0;
-  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "F%lu.%03lu", (unsigned long)(hz / 1000u), (unsigned long)(hz % 1000u));
-  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nd2500");             /* +-2.5 kHz peak, CTCSS included */
-  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nc%ld", c);
-  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nl350");              /* CTCSS deviation, Hz */
-  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Np%ld", p);
-  DIAG.printf("NFM: TX %s on %lu.%05lu MHz, %ld dBm, CTCSS %ld.%ld Hz%s\n", nfm_file_name((int)f - 1),
-              (unsigned long)(hz / 1000000u), (unsigned long)((hz % 1000000u) / 10u), p, c / 10, c % 10,
-              rep ? ", repeat" : "");
-  /* FG23 back to I/Q first (an on-chip mode would ignore 'N'); the decoder
-   * pre-fills its ring meanwhile */
-  rm_reset();
-  rm_push(">AMS", 300); rm_push(">A0", 1500); rm_push("NFMGO", 0);
+  DIAG.printf("NFM: TX %s%s\n", nfm_file_name((int)f - 1), rep ? ", repeat" : "");
+  nfm_key(hz, p, c, true);
 }
 
 /* NFMDRY <file#>: decode and drain at the real 16000 B/s like a transmission,
@@ -2566,6 +2603,8 @@ static void deliver(const uint8_t *b)
   /* AIS: GMSK 9600, same raw int16 I/Q (ais_mode.cpp / ais_rx.c). Its own
    * DDC decimates, so it also runs at 100 ksps (dual A+B, AISIQ2). */
   if (!usbhost_usb_mode() && cur_sps <= 100000u && ui_mode() == UI_PAGE_AIS) ais_mode_feed(iq, nsamp, cur_sps);
+  /* parrot: its own NBFM demodulator on the NFM TX channel (50 ksps) */
+  if (parrot_on()) parrot_feed(iq, nsamp, cur_sps);
 
   /* --- (a) USB: the WHOLE block goes, header included. The PC side strips
    * the header; in return it can resynchronise on the magic at any time,
@@ -2941,6 +2980,22 @@ static void console_dispatch(const char *cmd)
   if (!strcmp(cmd, "NFMGO"))       { nfm_cmd_go(); return; }
   if (!strncmp(cmd, "NFMRX ", 6))  { nfm_rx_begin(cmd + 6); return; }   /* tools/nfm_upload.py */
   if (!strncmp(cmd, "FGL ", 4))    { cmdlink_send(cmd + 4); return; }    /* raw FG23 line (measurements: Nd, Nt, F...) */
+  if (!strncmp(cmd, "PARROT", 6))  { if (cmd[6]) parrot_enable(atoi(cmd + 6) != 0);
+                                     char b[24], l[24]; parrot_status(b, sizeof b); parrot_level(l, sizeof l);
+                                     DIAG.printf("PARROT: %s, level %s, call %s\n", b, l, parrot_call()); return; }
+  if (!strncmp(cmd, "NFMTONE", 7)) {   /* NFMTONE <Hz, 0 = carrier> <ms> <amp 0..8191 = 0..2.5 kHz> [dBm] [CTCSS 0.1 Hz] */
+    long hz = 1000, ms = 5000, amp = 4000, p = menu_settings()->nfm_pwr, c = 0;
+    sscanf(cmd + 7, "%ld %ld %ld %ld %ld", &hz, &ms, &amp, &p, &c);
+    if (!parrot_host_tx_idle()) { DIAG.println("NFMTONE: busy"); return; }
+    if (ms < 100 || ms > 600000 || amp < 0 || amp > 8191 || p < -40 || p > 20) { DIAG.println("NFMTONE: bad argument"); return; }
+    nfm_seq_clear(); nfm_seq_tone(hz, ms, hz ? amp : 0);
+    if (!nfm_seq_start(false)) { DIAG.printf("NFMTONE: %s\n", nfm_play_err()); return; }
+    nfm_key(nfm_menu_hz(), p, c, rm_mode != 0);
+    DIAG.printf("NFMTONE: %ld Hz, %ld ms, amp %ld (%ld Hz dev), %ld dBm\n", hz, ms, amp, amp * 2500 / 8191, p);
+    return;
+  }
+  if (!strncmp(cmd, "PARCALL ", 8)) { parrot_set_call(cmd + 8); DIAG.printf("PARROT: call %s\n", parrot_call()); return; }
+  if (!strncmp(cmd, "PARDBG", 6))  { parrot_debug(cmd[6] == '1'); return; }
   if (!strncmp(cmd, "NFMTRIM", 7)) {                                    /* NFMTRIM [Hz]: carrier trim, saved in NVS */
     if (cmd[7]) menu_set_nfm_trim((int32_t)atol(cmd + 7));
     DIAG.printf("NFM: carrier trim %+ld Hz\n", (long)menu_settings()->nfm_trim);
@@ -3312,8 +3367,30 @@ static void radio_view_tick(uint32_t now)
  *                              SETUP
  * =================================================================== */
 
+/* Boot breadcrumbs + guard (2026-12-04: ID1 and ID2 both stayed black after
+ * being plugged into a laptop until a reset - the ESP hung somewhere in
+ * setup(), the TFT comes up only ~6 s in). The stage survives a reset in
+ * RTC memory and is printed at the next boot; a setup() that has not
+ * finished in 60 s restarts the chip instead of hanging. */
+#include "esp_rom_sys.h"
+#include "esp_system.h"
+RTC_NOINIT_ATTR static uint32_t s_boot_magic, s_boot_stage;
+static volatile uint32_t s_stage_now = 0;
+static void boot_stage(uint32_t n) { s_stage_now = n; s_boot_stage = n; s_boot_magic = 0xB007CAFEu; }
+static void boot_guard_cb(void *)
+{
+  if (s_stage_now != 99u) { esp_rom_printf("BOOT: setup() stuck at stage %u for 60 s -> restart\n", (unsigned)s_stage_now); esp_restart(); }
+}
+
 void setup()
 {
+  uint32_t prev_stage = (s_boot_magic == 0xB007CAFEu) ? s_boot_stage : 0xFFFFFFFFu;
+  boot_stage(1);
+  {
+    static esp_timer_handle_t t;
+    esp_timer_create_args_t a = {}; a.callback = boot_guard_cb; a.name = "bootguard";
+    if (esp_timer_create(&a, &t) == ESP_OK) esp_timer_start_once(t, 60000000ULL);
+  }
   /* HardwareSerial has NO TX ring buffer by default: write() blocks until
    * the bytes are in the hardware FIFO. A 180-character statistics line at
    * 115200 is ~16 ms - in that time three blocks arrive on i8, and if no SPI
@@ -3322,6 +3399,9 @@ void setup()
   Serial0.setTxBufferSize(2048);
   Serial0.setRxBufferSize(4096);   /* fg23_prog: 2 kB image chunks */
   Serial0.begin(115200);
+  Serial0.printf("\nBOOT: reset reason %d, previous boot %s%u\n", (int)esp_reset_reason(),
+                 prev_stage == 0xFFFFFFFFu ? "unknown (power-on)" : "reached stage ", prev_stage == 0xFFFFFFFFu ? 0u : (unsigned)prev_stage);
+  boot_stage(2);
 
   /* The native USB CDC TX buffer is a few hundred bytes by default, which
    * cannot even hold one 1040-byte block - this is where the whole chain
@@ -3351,6 +3431,7 @@ void setup()
    * method, hence the compile-time condition. Must be called BEFORE begin(). */
   RAW.enableReboot(false);
 #endif
+  boot_stage(3);
   RAW.begin();
 #if FG23_USB_TINYUSB
   /* With TinyUSB the stack must be started explicitly. Idempotent: if the
@@ -3358,8 +3439,10 @@ void setup()
   USB.begin();
 #endif
   delay(400);
+  boot_stage(4);
 
   oled_init();
+  boot_stage(5);
 
   DIAG.println("\n=== FG23 -> ESP32-S3 -> USB + WiFi + rtl_tcp ===");
   /* Make it VISIBLE in the log which USB mode is running - the two behave
@@ -3515,7 +3598,9 @@ void setup()
     }
   }
 
+  boot_stage(6);
   wifi_start();
+  boot_stage(7);
 
   DIAG.println("\n--- HOW TO CONNECT ---");
   /* IMPORTANT: the String must go into a VARIABLE. my_ip.toString().c_str()
@@ -3533,6 +3618,7 @@ void setup()
 #else
   DIAG.println("rtl_tcp (1234): DISABLED (RTL_ENABLE 0) - +75 kB RAM");
 #endif
+  boot_stage(8);
   ui_init();
 #if SPY_ENABLE
   spy_init(PORT_SPY, spy_tune_cb, spy_scan_cb);
@@ -3543,7 +3629,9 @@ void setup()
   cw_rx_init();
   ais_mode_init();
   adsb_init();           /* FG23 Mode S aircraft table + tar1090/readsb JSON on :8080 */
+  boot_stage(9);
   nfm_play_init();       /* MP3 files for the NBFM TX on LittleFS; file server :8081 once WiFi is up */
+  parrot_init();         /* off until switched on (menu 5 / PARROT 1) */
 
   DIAG.println("Over USB (PC-side decoder + SPI loss measurement):");
   DIAG.println("   python usb_aprs_rx.py --period 1.131 --seconds 90");
@@ -3561,7 +3649,9 @@ void setup()
   DIAG.println("The FG23 starts with autostart - no need to send 'i32'.");
 
 #if FLASHLOG_ENABLE
+  boot_stage(10);
   flashlog_init();
+  boot_stage(11);
 #endif
 
   /* WiFi throughput ceiling meter. Opens its own task and port (7777), but
@@ -3581,7 +3671,9 @@ void setup()
 
   /* ILI9341 status display. SPI2 (IO_MUX 9-14) - the FG23 slave is on SPI3,
    * so there is no bus conflict. TE is not connected (47 belongs to the RGB LED). */
+  boot_stage(12);
   tft_init();
+  boot_stage(13);
 
   /* On-screen menu: settings from NVS, applied to the LED/FFT now and to
    * the FG23 (decimation, tuning) once the stream state is known. */
@@ -3601,9 +3693,11 @@ void setup()
     delay(2500);
   }
   menu_apply_boot();
+  boot_stage(14);
   ui_apply_mode_tune();      /* APRS start mode -> 144.800, overrides the NVS freq */
   usbhost_init();
   DIAG.println("MENU: OK button opens it; console 'M' toggles it");
+  boot_stage(99);
 
   /* Put the IP on the display immediately, no 1.5 s wait for it. */
   oled_tick(millis() + OLED_REFRESH_MS);
@@ -3785,6 +3879,7 @@ void loop()
   nfm_play_tick(now);
   nfm_dry_tick(now);
   nfm_restart_tick(now);
+  parrot_tick(now);
   rm_tick(now);
   fg23_stall_tick(now);
   usbhost_tick(now);

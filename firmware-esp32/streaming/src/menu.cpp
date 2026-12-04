@@ -18,6 +18,7 @@
 #include "devid.h"
 #include "nvs.h"
 #include "nfm_play.h"
+#include "parrot.h"
 
 #ifndef MENU_OUT
 #define MENU_OUT Serial0
@@ -29,7 +30,7 @@ const int     MENU_DECIM_N = 5;
 /* ===================== settings + NVS ================================= */
 /* defaults: standalone, R=8, LoRa-APRS, dim LED; I/Q mode, ADS-B thr 10;
  * NFM TX: file 1, PMR ch 1, MINIMUM power (-15: the PA floor is ~-14 dBm), no CTCSS, once */
-#define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 0, 10, 1, 1, -15, 0, 0, 0 }
+#define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 0, 10, 1, 1, -15, 0, 0, 0, 10, 1, 1, 1, 10 }
 static menu_settings_t s_set = SET_DEFAULTS;
 static bool     s_nvs_dirty = false;
 static uint32_t s_nvs_dirty_ms = 0;
@@ -56,8 +57,18 @@ static void nvs_load(void)
   nvs_get_i32(h, "nct",   &s_set.nfm_ctcss);
   nvs_get_i32(h, "nrp",   &s_set.nfm_rep);
   nvs_get_i32(h, "ntr",   &s_set.nfm_trim);
+  nvs_get_i32(h, "psq",   &s_set.par_sq);
+  nvs_get_i32(h, "pbp",   &s_set.par_beep);
+  nvs_get_i32(h, "pid",   &s_set.par_id);
+  nvs_get_i32(h, "pif",   &s_set.par_idfile);
+  nvs_get_i32(h, "pim",   &s_set.par_idmin);
   nvs_close(h);
   if (s_set.nfm_trim < -20000 || s_set.nfm_trim > 20000) s_set.nfm_trim = 0;
+  if (s_set.par_sq < 3 || s_set.par_sq > 40) s_set.par_sq = 10;
+  s_set.par_beep = s_set.par_beep ? 1 : 0;
+  if (s_set.par_id < 0 || s_set.par_id > 3) s_set.par_id = 1;
+  if (s_set.par_idfile < 1 || s_set.par_idfile > 16) s_set.par_idfile = 1;
+  if (s_set.par_idmin < 0 || s_set.par_idmin > 60) s_set.par_idmin = 10;
   if (s_set.rx_mode < 0 || s_set.rx_mode > 3) s_set.rx_mode = 0;
   if (s_set.adsb_thr < 4 || s_set.adsb_thr > 40) s_set.adsb_thr = 10;
   if (s_set.nfm_file < 1 || s_set.nfm_file > 16) s_set.nfm_file = 1;
@@ -90,6 +101,11 @@ static void nvs_save(void)
   nvs_set_i32(h, "nct",   s_set.nfm_ctcss);
   nvs_set_i32(h, "nrp",   s_set.nfm_rep);
   nvs_set_i32(h, "ntr",   s_set.nfm_trim);
+  nvs_set_i32(h, "psq",   s_set.par_sq);
+  nvs_set_i32(h, "pbp",   s_set.par_beep);
+  nvs_set_i32(h, "pid",   s_set.par_id);
+  nvs_set_i32(h, "pif",   s_set.par_idfile);
+  nvs_set_i32(h, "pim",   s_set.par_idmin);
   nvs_commit(h);
   nvs_close(h);
   MENU_OUT.println("MENU: settings saved");
@@ -159,6 +175,12 @@ static void apply_nfm_live(void)
   menu_host_nfm_restart(b, 1500);
 }
 static void act_nfm_stop(void) { menu_host_console("NFMSTOP"); }
+int menu_ctcss_dhz(int idx) { return (idx >= 0 && idx < 39) ? CTCSS_DHZ[idx] : 0; }
+
+/* ---- parrot (never stored on: off at every boot) ---- */
+static int32_t s_par_on = 0;
+static void apply_par_on(void) { menu_host_parrot((int)s_par_on); }
+static const char *const OPT_PARID[] = { "off", "CW", "MP3", "CW+MP3" };
 void menu_set_nfm_trim(int32_t hz)
 {
   if (hz < -20000 || hz > 20000) return;
@@ -213,6 +235,10 @@ static const char *g_nfm_freq(char *b, int n){ uint32_t hz = 446006250u + (uint3
                                                snprintf(b, n, "%lu.%05lu", (unsigned long)(hz / 1000000u), (unsigned long)((hz % 1000000u) / 10u)); return b; }
 static const char *g_nfm_st(char *b, int n)  { menu_host_nfm_status(b, n); return b; }
 static const char *g_nfm_web(char *b, int n) { snprintf(b, n, ":%d %luk", NFM_HTTP_PORT, (unsigned long)nfm_fs_free_k()); return b; }
+
+static const char *g_par_st(char *b, int n)  { parrot_status(b, n); return b; }
+static const char *g_par_lvl(char *b, int n) { parrot_level(b, n); return b; }
+static const char *g_par_call(char *b, int n){ snprintf(b, n, "%s", parrot_call()); return b; }
 
 /* ---- enum option tables ---- */
 static const char *const OPT_MODE[]  = { "STANDALONE", "USB" };
@@ -284,13 +310,25 @@ static const mi_t M_NFM[] = {
   { "Files",     MI_VALUE, NULL, 0, g_nfm_cnt },
   { "Web",       MI_VALUE, NULL, 0, g_nfm_web },
 };
+static const mi_t M_PARROT[] = {
+  { "Enable",    MI_BOOL,  NULL, 0, NULL, apply_par_on, &s_par_on },
+  { "Status",    MI_VALUE, NULL, 0, g_par_st },
+  { "dB/floor",  MI_VALUE, NULL, 0, g_par_lvl },
+  { "Squelch dB",MI_INT,   NULL, 0, NULL, NULL, &s_set.par_sq,     NULL, 0, 3, 40, 1, 5 },
+  { "Beep",      MI_BOOL,  NULL, 0, NULL, NULL, &s_set.par_beep },
+  { "ID",        MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_id,     OPT_PARID, 4 },
+  { "ID file #", MI_INT,   NULL, 0, NULL, NULL, &s_set.par_idfile, NULL, 0, 1, NFM_MAX_FILES, 1, 4 },
+  { "ID min",    MI_INT,   NULL, 0, NULL, NULL, &s_set.par_idmin,  NULL, 0, 0, 60, 1, 5 },
+  { "Call",      MI_VALUE, NULL, 0, g_par_call },
+};
 static const mi_t M_MAIN[] = {
   { "1 INFO",       MI_SUB, M_INFO,  (int)(sizeof M_INFO  / sizeof M_INFO[0])  },
   { "2 WIFI",       MI_SUB, M_WIFI,  (int)(sizeof M_WIFI  / sizeof M_WIFI[0])  },
   { "3 RADIO MODE", MI_SUB, M_RADIO, (int)(sizeof M_RADIO / sizeof M_RADIO[0]) },
   { "4 NFM TX",     MI_SUB, M_NFM,   (int)(sizeof M_NFM   / sizeof M_NFM[0])   },
-  { "5 SDR CONFIG", MI_SUB, M_SDR,   (int)(sizeof M_SDR   / sizeof M_SDR[0])   },
-  { "6 SYSTEM",     MI_SUB, M_SYS,   (int)(sizeof M_SYS   / sizeof M_SYS[0])   },
+  { "5 PARROT",     MI_SUB, M_PARROT,(int)(sizeof M_PARROT / sizeof M_PARROT[0]) },
+  { "6 SDR CONFIG", MI_SUB, M_SDR,   (int)(sizeof M_SDR   / sizeof M_SDR[0])   },
+  { "7 SYSTEM",     MI_SUB, M_SYS,   (int)(sizeof M_SYS   / sizeof M_SYS[0])   },
 };
 
 /* ===================== navigation state =============================== */
@@ -393,6 +431,7 @@ void menu_open(void)
   s_editing = false;
   s_last_key_ms = millis();
   menu_host_info(&s_info); s_info_ms = millis();
+  tft_menu_owns(true);
   tft_overlay(true);
   push_level(M_MAIN, (int)(sizeof M_MAIN / sizeof M_MAIN[0]), "MENU");
   MENU_OUT.println("MENU: open");
@@ -403,6 +442,7 @@ void menu_close(void)
   if (s_depth < 0) return;
   s_depth = -1; s_editing = false;
   tft_overlay(false);
+  tft_menu_owns(false);
   if (s_nvs_dirty) { nvs_save(); s_nvs_dirty = false; }
   MENU_OUT.println("MENU: close");
 }

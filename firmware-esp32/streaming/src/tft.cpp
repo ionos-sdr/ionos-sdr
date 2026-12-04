@@ -221,6 +221,8 @@ static TaskHandle_t        s_task = NULL;
 static volatile uint32_t   s_drop = 0;
 static uint16_t            s_vsp  = TFA;
 static volatile bool       s_test = false;
+static volatile bool       s_menu_owns = false;   /* tft_menu_owns(): no view sprite over the menu */
+void tft_menu_owns(bool on) { s_menu_owns = on; }
 
 uint32_t tft_dropped(void) { return s_drop; }
 
@@ -726,6 +728,9 @@ static void view_render(void)
         g.print(v->ln[i].s);
     }
     lcd_lock();
-    if (s_test) s_spr->pushSprite(0, TFA);         /* only while the overlay is ours (VSP parked) */
+    /* only while the overlay is ours (VSP parked) - and not over the menu: a
+     * view handed over just before the menu opened painted the map over it
+     * (2026-12-04, "the menu flashes up, then the screen is back") */
+    if (s_test && !s_menu_owns) s_spr->pushSprite(0, TFA);
     lcd_unlock();
 }

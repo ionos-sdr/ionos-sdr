@@ -79,6 +79,7 @@ void tft_test_end(void);
 #define TFT_HDR_H 50
 void tft_overlay(bool on);
 bool tft_overlay_on(void);
+void tft_menu_owns(bool on);   /* the menu is on the overlay: a pending radio view must not paint over it */
 void tft_fill(int x, int y, int w, int h, uint16_t color);
 void tft_text(int x, int y, int size, uint16_t fg, uint16_t bg, const char *s);
 
