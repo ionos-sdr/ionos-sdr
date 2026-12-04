@@ -388,6 +388,10 @@ static void tft_task(void *arg)
         wait_te();
 
         lcd_lock();
+        /* the menu may have opened since the check above (it parks the scroll
+         * pointer under this lock): a row + scroll step now would rotate the
+         * menu by one line per row (ID2 2026-12-03: the NFM TX list wrapped) */
+        if (s_test) { lcd_unlock(); continue; }
         lcd.startWrite();
         lcd.pushImageDMA(0, new_vsp, W, 1, s_line);
         lcd.waitDMA();

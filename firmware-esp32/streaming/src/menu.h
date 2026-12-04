@@ -43,7 +43,10 @@ typedef struct {
   int32_t nfm_pwr;       /* dBm, -40 (FG23 minimum) .. 20 */
   int32_t nfm_ctcss;     /* index into the CTCSS table, 0 = off */
   int32_t nfm_rep;       /* repeat the file (2 s gap, carrier stays) */
+  int32_t nfm_trim;      /* NFM TX carrier trim, Hz, per board (ID2 2026-12-04: -4.9 kHz @446 MHz -> +4900) */
 } menu_settings_t;
+
+void menu_set_nfm_trim(int32_t hz);    /* console NFMTRIM: set + save */
 
 extern const int32_t MENU_DECIM[];     /* 2,4,8,16,32 */
 extern const int     MENU_DECIM_N;

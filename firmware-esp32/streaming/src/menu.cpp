@@ -28,8 +28,8 @@ const int     MENU_DECIM_N = 5;
 
 /* ===================== settings + NVS ================================= */
 /* defaults: standalone, R=8, LoRa-APRS, dim LED; I/Q mode, ADS-B thr 10;
- * NFM TX: file 1, PMR ch 1, MINIMUM power, no CTCSS, once */
-#define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 0, 10, 1, 1, -40, 0, 0 }
+ * NFM TX: file 1, PMR ch 1, MINIMUM power (-15: the PA floor is ~-14 dBm), no CTCSS, once */
+#define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 0, 10, 1, 1, -15, 0, 0, 0 }
 static menu_settings_t s_set = SET_DEFAULTS;
 static bool     s_nvs_dirty = false;
 static uint32_t s_nvs_dirty_ms = 0;
@@ -55,12 +55,14 @@ static void nvs_load(void)
   nvs_get_i32(h, "npw",   &s_set.nfm_pwr);
   nvs_get_i32(h, "nct",   &s_set.nfm_ctcss);
   nvs_get_i32(h, "nrp",   &s_set.nfm_rep);
+  nvs_get_i32(h, "ntr",   &s_set.nfm_trim);
   nvs_close(h);
+  if (s_set.nfm_trim < -20000 || s_set.nfm_trim > 20000) s_set.nfm_trim = 0;
   if (s_set.rx_mode < 0 || s_set.rx_mode > 3) s_set.rx_mode = 0;
   if (s_set.adsb_thr < 4 || s_set.adsb_thr > 40) s_set.adsb_thr = 10;
   if (s_set.nfm_file < 1 || s_set.nfm_file > 16) s_set.nfm_file = 1;
   if (s_set.nfm_ch < 1 || s_set.nfm_ch > 16) s_set.nfm_ch = 1;
-  if (s_set.nfm_pwr < -40 || s_set.nfm_pwr > 20) s_set.nfm_pwr = -40;
+  if (s_set.nfm_pwr < -15 || s_set.nfm_pwr > 20) s_set.nfm_pwr = -15;   /* below -15 the PA stays at ~-14 dBm (ID2, SA44B 2026-12-04) */
   if (s_set.nfm_ctcss < 0 || s_set.nfm_ctcss > 38) s_set.nfm_ctcss = 0;
   s_set.nfm_rep = s_set.nfm_rep ? 1 : 0;
   if (s_set.decim_idx < 0 || s_set.decim_idx >= MENU_DECIM_N) s_set.decim_idx = 2;
@@ -87,6 +89,7 @@ static void nvs_save(void)
   nvs_set_i32(h, "npw",   s_set.nfm_pwr);
   nvs_set_i32(h, "nct",   s_set.nfm_ctcss);
   nvs_set_i32(h, "nrp",   s_set.nfm_rep);
+  nvs_set_i32(h, "ntr",   s_set.nfm_trim);
   nvs_commit(h);
   nvs_close(h);
   MENU_OUT.println("MENU: settings saved");
@@ -114,7 +117,9 @@ static void act_save(void)        { nvs_save(); s_nvs_dirty = false; }
 static void act_factory(void)
 {
   const menu_settings_t d = SET_DEFAULTS;
+  int32_t trim = s_set.nfm_trim;          /* a per-board calibration, not a preference: kept */
   s_set = d;
+  s_set.nfm_trim = trim;
   nvs_save();
   apply_led(); apply_fft(); apply_decim(); apply_freq(); apply_mode();
   menu_host_rx_mode(0, s_set.adsb_thr, false);
@@ -138,6 +143,11 @@ static void act_nfm_start(void)
   menu_host_console(b);
 }
 static void act_nfm_stop(void) { menu_host_console("NFMSTOP"); }
+void menu_set_nfm_trim(int32_t hz)
+{
+  if (hz < -20000 || hz > 20000) return;
+  s_set.nfm_trim = hz; nvs_save(); s_nvs_dirty = false;
+}
 
 /* ===================== item model ===================================== */
 typedef enum { MI_SUB, MI_VALUE, MI_ACTION, MI_ENUM, MI_INT, MI_BOOL } mi_type_t;
@@ -248,7 +258,8 @@ static const mi_t M_NFM[] = {
   { "Length",    MI_VALUE, NULL, 0, g_nfm_len },
   { "PMR ch",    MI_INT,   NULL, 0, NULL, NULL, &s_set.nfm_ch,    NULL, 0, 1, 16, 1, 4 },
   { "MHz",       MI_VALUE, NULL, 0, g_nfm_freq },
-  { "Power dBm", MI_INT,   NULL, 0, NULL, NULL, &s_set.nfm_pwr,   NULL, 0, -40, 20, 1, 5 },
+  { "Trim Hz",   MI_INT,   NULL, 0, NULL, NULL, &s_set.nfm_trim,  NULL, 0, -20000, 20000, 10, 500 },
+  { "Power dBm", MI_INT,   NULL, 0, NULL, NULL, &s_set.nfm_pwr,   NULL, 0, -15, 20, 1, 5 },
   { "CTCSS Hz",  MI_ENUM,  NULL, 0, NULL, NULL, &s_set.nfm_ctcss, OPT_CTCSS, 39 },
   { "Repeat",    MI_BOOL,  NULL, 0, NULL, NULL, &s_set.nfm_rep },
   { "Start TX",  MI_ACTION, NULL, 0, NULL, act_nfm_start },

@@ -1801,6 +1801,7 @@ static void nfm_cmd_play(const char *a)
   if (ch >= 1 && ch <= 16) hz = 446006250u + (uint32_t)(ch - 1) * 12500u;      /* PMR446 */
   else if (ch >= 400000 && ch <= 470000) hz = (uint32_t)ch * 1000u;            /* kHz, e.g. 433075 */
   else { DIAG.println("NFM: channel 1..16 (PMR446) or 400000..470000 kHz"); return; }
+  hz = (uint32_t)((int32_t)hz + menu_settings()->nfm_trim);                  /* per-board carrier trim (NFMTRIM) */
   if (!nfm_play_start((int)f - 1, rep != 0)) {
     DIAG.printf("NFM: cannot play file %ld (%d on flash)%s%s\n", f, nfm_file_count(),
                 nfm_play_err()[0] ? ": " : "", nfm_play_err());
@@ -2910,6 +2911,12 @@ static void console_dispatch(const char *cmd)
   if (!strcmp(cmd, "NFMSTOP"))     { nfm_cmd_stop(); return; }
   if (!strcmp(cmd, "NFMGO"))       { nfm_cmd_go(); return; }
   if (!strncmp(cmd, "NFMRX ", 6))  { nfm_rx_begin(cmd + 6); return; }   /* tools/nfm_upload.py */
+  if (!strncmp(cmd, "FGL ", 4))    { cmdlink_send(cmd + 4); return; }    /* raw FG23 line (measurements: Nd, Nt, F...) */
+  if (!strncmp(cmd, "NFMTRIM", 7)) {                                    /* NFMTRIM [Hz]: carrier trim, saved in NVS */
+    if (cmd[7]) menu_set_nfm_trim((int32_t)atol(cmd + 7));
+    DIAG.printf("NFM: carrier trim %+ld Hz\n", (long)menu_settings()->nfm_trim);
+    return;
+  }
   if (!strncmp(cmd, "NFMDRY", 6)) {
     int f = atoi(cmd + 6);
     if (dry_on || fm_src || nfm_pending_go()) { DIAG.println("NFMDRY: busy"); return; }
