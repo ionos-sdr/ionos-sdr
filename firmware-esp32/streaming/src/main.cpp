@@ -311,6 +311,7 @@
 #include "adsb_esp.h"       /* ADS-B: aircraft table, tar1090/readsb JSON on :8080 */
 #include "nfm_play.h"       /* NBFM TX from MP3 files on LittleFS, file server on :8081 */
 #include "parrot.h"         /* PMR parrot: simplex store-and-forward (menu 5) */
+#include "opmode.h"         /* THE operating mode: one source of truth for the displays/menu */
 #define MAP_META_ONLY
 #include "map_data.h"       /* TFT base maps: MAP_LAT0/LON0, MAP_LEVELS (zoom choice in view_adsb) */
 #include "radio_sm.h"       /* the FG23's state from its blocks (docs/radio-state-machine.md) */
@@ -1089,10 +1090,10 @@ static void oled_fit(int x, int y, const char *s)
  * any page you see WHAT IS RUNNING - not just what you are looking at. */
 static void oled_header(const char *title)
 {
-  ui_page_t m = ui_mode();
-  const char *tag = (m == UI_PAGE_STATUS) ? "---" : ui_page_name(m);
+  /* the operating mode (opmode.h) - the same source as the TFT header and the menu */
+  const char *tag = usbhost_usb_mode() ? "USB" : op_tx() ? "TX" : op_tag(op_mode());
   rs_state_t rst = rs_get()->st;
-  if (rst != RS_IQ && rst != RS_BOOT) tag = rs_name(rst);   /* the FG23's real state wins */
+  if (rst == RS_SWITCH || rst == RS_SILENT) tag = rs_name(rst);   /* the FG23 not (yet) doing it: say so */
 
   /* The indicator is RIGHT-aligned by its actual pixel width - not estimated
    * from the character count. 5x8 is needed so that longer names (e.g.
@@ -1143,9 +1144,9 @@ static void oled_page_status(void)
   if (cur_sps) snprintf(buf, sizeof buf, "%lu sps", (unsigned long)cur_sps);
   else         snprintf(buf, sizeof buf, "no data");
   oled_fit(0, 57, buf);
-  if (oled_khz) {
+  if (op_khz()) {
     snprintf(buf, sizeof buf, "%lu.%03lu",
-             (unsigned long)(oled_khz / 1000), (unsigned long)(oled_khz % 1000));
+             (unsigned long)(op_khz() / 1000), (unsigned long)(op_khz() % 1000));
     oled_fit(74, 57, buf);
   }
 }
@@ -1169,9 +1170,9 @@ static void oled_page_rf(void)
 
   /* frequency in large type, MHz with three decimals */
   u8g2.setFont(u8g2_font_7x13B_tr);
-  if (oled_khz) {
+  if (op_khz()) {
     snprintf(buf, sizeof buf, "%lu.%03lu MHz",
-             (unsigned long)(oled_khz / 1000), (unsigned long)(oled_khz % 1000));
+             (unsigned long)(op_khz() / 1000), (unsigned long)(op_khz() % 1000));
   } else {
     snprintf(buf, sizeof buf, "-- MHz");
   }
@@ -1605,6 +1606,7 @@ static void fm_tick(uint32_t now)
     Serial1.print(fm_fmt ? "N2\r" : "N\r");          /* raw, ONCE (a repeat would be audio) */
     if (fm_fmt) { Serial1.flush(); Serial1.updateBaudRate(230400); }   /* the FG23 switches with it */
     s_fm_active = true; fm_t = now; fm_bytes = 0; fm_log_ms = now; fm_log_bytes = 0; fm_rx_ms = now;
+    rs_tx(true);
     fm_state = 3; DIAG.println("NBFM: -> FG23 N, audio follows");
     break;
   case 3: {                                          /* audio: never block the loop */
@@ -1669,8 +1671,11 @@ static void fm_tick(uint32_t now)
   case 4:
     if (now - fm_t >= 1500u) {
       if (fm_fmt) { Serial1.updateBaudRate(CMDLINK_BAUD); fm_fmt = 0; }   /* the FG23 is back at 115200 by now */
+      bool was_tx = s_fm_active;
       s_fm_active = false; fm_state = 0; DIAG.println("NBFM: link released");
-      if (fm_src) { fm_src = 0; fm_t0_us = 0; fm_stop_req = false; rm_after_tx(); } }
+      if (was_tx) rs_tx(false);
+      if (fm_src) { fm_src = 0; fm_t0_us = 0; fm_stop_req = false; }
+      rm_after_tx(); }
     break;
   default: break;
   }
@@ -1692,7 +1697,7 @@ static void fg23_stall_tick(uint32_t now)
   const rs_info_t *r = rs_get();
   if (s_fm_active || fm_state != 0) return;
   if (r->st != RS_SILENT || r->prev != RS_IQ) return;
-  if (now - r->since_ms < 4000u || (last_kick && now - last_kick < 20000u)) return;
+  if ((int32_t)(now - r->since_ms) < 4000 || (last_kick && now - last_kick < 20000u)) return;   /* signed: since_ms may be > now */
   last_kick = now;
   DIAG.println("FG23: I/Q silent > 4 s -> SWD kick (FGINFO)");
   fg23_prog_cmd("FGINFO", Serial0);
@@ -1744,15 +1749,19 @@ static void rm_build(int m, int thr)
     rm_push("AISHWGA", 300); rm_push("AISHWX1", 0);
     break;
   case 2: rm_push("AISHWC0", 300); rm_push("AISHWD0", 300); rm_push("AISHW1", 0); break;
-  case 3: rm_push("AISHWC0", 300); rm_push("AISHWD0", 300); rm_push("AISIQ2", 0); break;
-  default: rm_push("RMIQ", 0); break;
+  case 3: rm_push("AISHWC0", 300); rm_push("AISHWD0", 300); rm_push("AISIQ2", 300); rm_push("OPAPPLY", 0); break;
+  default: rm_push("OPAPPLY", 0); break;          /* I/Q: the operating mode's frequency + rate */
   }
   DIAG.printf("RXMODE: -> %s%s\n", RM_NAME[m], m == 1 ? " (ADS-B on-chip)" : "");
 }
 
+/* after a transmission: the FG23 resumed I/Q on the TX frequency by itself -
+ * an on-chip mode is rebuilt, an I/Q mode gets its frequency and rate back */
+static void op_apply_iq(void);
 static void rm_after_tx(void)
 {
-  if (rm_mode != 0) rm_build(rm_mode, rm_thr);
+  if (rm_mode == 1 || rm_mode == 2) rm_build(rm_mode, rm_thr);
+  else op_apply_iq();
 }
 
 static bool nfm_pending_go(void);
@@ -1797,9 +1806,10 @@ static bool nfm_pending_go(void)
 /* Key the TX for the sequence nfm_play already runs: header lines (F with the
  * trim, Nd, Nc, Nl, Np), then 'N2'. prep: take the FG23 out of any on-chip
  * mode first (AMS, A0 + 1.5 s); the parrot skips it (the FG23 streams I/Q). */
+static long s_tx_dbm = 0;                 /* the running TX's power, for the displays */
 static void nfm_key(uint32_t hz, long p, long c, bool prep)
 {
-  nfm_freq_hz = hz;
+  nfm_freq_hz = hz; s_tx_dbm = p;
   fm_hdr_n = 0;
   snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "F%lu.%03lu", (unsigned long)(hz / 1000u), (unsigned long)(hz % 1000u));
   snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nd2500");             /* +-2.5 kHz peak, CTCSS included */
@@ -1823,6 +1833,8 @@ static uint32_t nfm_menu_hz(void)
 extern "C" bool parrot_host_key(uint32_t hz, long dbm, long ctcss_dhz)
 {
   if (fm_state != 0 || s_fm_active || nfm_pending_go() || dry_on) return false;
+  if (rs_onchip() || op_mode() != OP_PARROT) return false;          /* the FG23 is not ours for TX now */
+  if (!op_tx_allowed(hz)) { DIAG.printf("PARROT: TX %lu Hz outside the allowed bands - refused\n", (unsigned long)hz); return false; }
   nfm_key(hz, dbm, ctcss_dhz, false);
   return true;
 }
@@ -1832,12 +1844,11 @@ extern "C" bool parrot_host_tx_idle(void)
 }
 extern "C" void parrot_host_tune(uint32_t hz)
 {
-  if (rm_mode != 0) { rm_req = 0; rm_req_ms = millis(); }           /* on-chip -> I/Q */
-  /* the normal tuning path (Hz resolution): the waterfall header follows */
+  /* opmode put the FG23 in I/Q before enabling the parrot; the normal tuning path (Hz resolution): the waterfall header follows */
   if (rtl_pending_set(hz / 1000u)) rtl_pending_set_frac((uint16_t)(hz % 1000u));
   if (cur_decim != 8u) menu_host_set_decim(8);                       /* 50 ksps */
 }
-extern "C" void menu_host_parrot(int on) { parrot_enable(on != 0); }
+extern "C" void menu_host_parrot(int on) { op_request(on ? OP_PARROT : (op_mode_t)menu_settings()->rx_mode, "menu"); }
 
 static void nfm_cmd_play(const char *a)
 {
@@ -1848,8 +1859,9 @@ static void nfm_cmd_play(const char *a)
   if (c != 0 && (c < 670 || c > 2541)) { DIAG.println("NFM: CTCSS 0 or 670..2541 (0.1 Hz)"); return; }
   uint32_t hz;
   if (ch >= 1 && ch <= 16) hz = 446006250u + (uint32_t)(ch - 1) * 12500u;      /* PMR446 */
-  else if (ch >= 400000 && ch <= 470000) hz = (uint32_t)ch * 1000u;            /* kHz, e.g. 433075 */
-  else { DIAG.println("NFM: channel 1..16 (PMR446) or 400000..470000 kHz"); return; }
+  else if (ch >= 100000 && ch <= 1000000) hz = (uint32_t)ch * 1000u;          /* kHz, e.g. 433075 */
+  else { DIAG.println("NFM: channel 1..16 (PMR446) or a frequency in kHz"); return; }
+  if (!op_tx_allowed(hz)) { DIAG.println("NFM: TX only in 144-146, 430-440 MHz or PMR446"); return; }
   hz = (uint32_t)((int32_t)hz + menu_settings()->nfm_trim);                  /* per-board carrier trim (NFMTRIM) */
   if (!nfm_play_start((int)f - 1, rep != 0)) {
     DIAG.printf("NFM: cannot play file %ld (%d on flash)%s%s\n", f, nfm_file_count(),
@@ -1926,7 +1938,7 @@ extern "C" void menu_host_nfm_status(char *b, int n)
   else snprintf(b, n, "idle");
 }
 
-extern "C" bool menu_host_busy(void) { return fm_src == 1 || nfm_pending_go() || dry_on || nfm_rs_on; }
+extern "C" bool menu_host_busy(void) { return fm_src == 1 || nfm_pending_go() || dry_on || nfm_rs_on || parrot_on(); }
 
 /* Live re-keying (2026-12-04): a changed file / channel / trim / power /
  * CTCSS / repeat, or Start TX pressed while a TX runs, restarts it with the
@@ -1955,8 +1967,158 @@ static void nfm_restart_tick(uint32_t now)
 extern "C" void menu_host_fg23_state(char *b, int n)
 {
   const rs_info_t *r = rs_get();
-  if (rm_i < rm_n) snprintf(b, n, "switching");
+  if (rm_i < rm_n && !nfm_pending_go()) snprintf(b, n, "switching");
   else snprintf(b, n, "%s", rs_name(r->st));
+}
+
+/* ===================== Operating mode (opmode.h, 2026-12-04) =====================
+ * One source of truth for what the radio does. Everything that used to pick
+ * a mode by itself (paging to a demod page, AISHW/AISIQ/AISBENCH, RMIQ's
+ * "AIS -> APRS" rule, the parrot's own rm request, the boot sequence of NVS
+ * frequency + APRS tune + deferred rx_mode) now goes through op_request /
+ * op_apply_iq. The rm queue (above) stays the FG23 driver for the on-chip
+ * modes; it ends with OPAPPLY, which tunes the mode's frequency and rate. */
+static op_mode_t s_op = OP_IQ;
+static op_mode_t s_op_pend = OP_N;
+static uint32_t  s_op_pend_ms = 0;
+static const char *const OP_NAME[OP_N] = { "I/Q SDR", "APRS iGate", "CW", "AIS I/Q", "AIS chip", "ADS-B chip", "Parrot" };
+static const char *const OP_TAG[OP_N]  = { "SDR", "APRS", "CW", "AIS-IQ", "AIS-HW", "ADS-B", "PARROT" };
+extern "C" op_mode_t   op_mode(void)           { return s_op; }
+extern "C" const char *op_name(op_mode_t m)    { return (m < OP_N) ? OP_NAME[m] : "?"; }
+extern "C" const char *op_tag(op_mode_t m)     { return (m < OP_N) ? OP_TAG[m] : "?"; }
+static int op_rm(op_mode_t m) { return m == OP_ADSB_CHIP ? 1 : m == OP_AIS_CHIP ? 2 : m == OP_AIS_IQ ? 3 : 0; }
+extern "C" bool op_tx(void) { return fm_state != 0 || s_fm_active || nfm_pending_go() || nfm_rs_on; }
+
+/* TX only where a licence (amateur) or the licence-free PMR446 rule covers it */
+extern "C" bool op_tx_allowed(uint32_t hz)
+{
+  return (hz >= 144000000u && hz <= 146000000u) || (hz >= 430000000u && hz <= 440000000u) ||
+         (hz >= 446000000u && hz <= 446200000u);
+}
+
+extern "C" uint32_t op_khz(void)
+{
+  uint32_t k = rs_freq_khz();
+  if (!k) k = rs_get()->tune_khz;
+  return k ? k : oled_khz;
+}
+
+static ui_page_t op_page(op_mode_t m)
+{
+  switch (m) {
+    case OP_APRS: return UI_PAGE_APRS;
+    case OP_CW:   return UI_PAGE_CW;
+    case OP_AIS_IQ: case OP_AIS_CHIP: return UI_PAGE_AIS;
+    default:      return UI_PAGE_STATUS;
+  }
+}
+
+/* the I/Q modes' frequency and rate; on-chip modes: nothing (the rm sequence did it) */
+static void op_apply_iq(void)
+{
+  const menu_settings_t *m = menu_settings();
+  int32_t Rd = menu_decim() < 8 ? 8 : menu_decim();             /* the ESP demods need <= 50 ksps */
+  switch (s_op) {
+    case OP_IQ:     menu_host_tune((uint32_t)m->freq_khz); menu_host_set_decim(menu_decim()); break;
+    case OP_APRS:   menu_host_tune(UI_APRS_KHZ);           menu_host_set_decim(Rd); break;
+    case OP_CW:     menu_host_tune((uint32_t)m->freq_khz); menu_host_set_decim(Rd); break;
+    case OP_AIS_IQ: menu_host_tune(ais_mode_tune_khz());   menu_host_set_decim(ais_mode_decim()); break;
+    case OP_PARROT:
+      if (!parrot_on()) {
+        parrot_enable(true);
+        if (!parrot_on()) { DIAG.println("OP: the parrot could not start - back to the stored mode");
+                            op_request((op_mode_t)menu_settings()->rx_mode, "parrot failed"); }
+      } else parrot_retune();
+      break;
+    default: break;
+  }
+}
+
+extern "C" bool op_request(op_mode_t m, const char *src)
+{
+  if (m >= OP_N) return false;
+  if (usbhost_usb_mode() && m != OP_IQ) { DIAG.printf("OP: %s refused - USB host mode owns the radio\n", op_name(m)); return false; }
+  op_mode_t old = s_op;
+  if (op_tx() && !(old == OP_PARROT && m == OP_PARROT)) {      /* the link carries audio: after the TX */
+    s_op_pend = m; s_op_pend_ms = millis();
+    DIAG.printf("OP: %s queued until the transmission ends (%s)\n", op_name(m), src);
+    return true;
+  }
+  s_op_pend = OP_N;
+  if (old == OP_PARROT && m != OP_PARROT) parrot_enable(false);
+  s_op = m;
+  if (m != OP_PARROT) menu_set_op((int)m);                      /* NVS: the boot mode (never the parrot) */
+  DIAG.printf("OP: %s -> %s (%s)\n", op_name(old), op_name(m), src);
+  int rm = op_rm(m);
+  if (rm != rm_mode) {                                          /* the FG23 changes mode: the rm sequence, then OPAPPLY */
+    rm_req = rm; rm_req_thr = menu_settings()->adsb_thr; rm_req_ms = millis() + 300u;
+  } else if (rm == 1 && rm_thr != menu_settings()->adsb_thr) {  /* ADS-B: only the threshold */
+    rm_req = 1; rm_req_thr = menu_settings()->adsb_thr; rm_req_ms = millis();
+  } else op_apply_iq();
+  if (m != old) ui_show(op_page(m));
+  return true;
+}
+
+extern "C" void op_request_later(op_mode_t m, uint32_t delay_ms)
+{
+  s_op_pend = m; s_op_pend_ms = millis() + delay_ms;
+}
+
+extern "C" void op_reapply(void)
+{
+  if (s_op == OP_IQ || s_op == OP_CW || s_op == OP_APRS) op_apply_iq();
+}
+
+extern "C" void op_panic(const char *src)
+{
+  DIAG.printf("OP: PANIC (%s) - every TX off, parrot off, I/Q SDR\n", src);
+  nfm_rs_on = false;
+  if (parrot_on()) parrot_enable(false);
+  if (fm_src == 1 || nfm_pending_go() || dry_on) nfm_cmd_stop();
+  if (fm_src == 0 && fm_state != 0) fm_cli.stop();              /* PC audio: drop the client */
+  op_request(OP_IQ, src);
+}
+
+extern "C" void op_label(char *b, int n, uint16_t *col)
+{
+  uint32_t k = op_khz();
+  char f[16];
+  if (k) snprintf(f, sizeof f, "%lu.%03lu", (unsigned long)(k / 1000u), (unsigned long)(k % 1000u));
+  else snprintf(f, sizeof f, "-");
+  uint16_t c = 0x07FF;                                          /* cyan */
+  if (usbhost_usb_mode())   { snprintf(b, n, "USB HOST %s", f); c = 0xFFE0; }
+  else if (op_tx())         { snprintf(b, n, "TX %s %lddBm", f, s_tx_dbm); c = 0xF800; }
+  else switch (s_op) {
+    case OP_PARROT: { char st[16]; parrot_status(st, sizeof st); snprintf(b, n, "PRT %s %s", f, st); c = 0xF81F; break; }
+    case OP_AIS_CHIP:  snprintf(b, n, "AIS chip %s", f); c = 0x5DDF; break;
+    case OP_ADSB_CHIP: snprintf(b, n, "ADS-B chip 1090"); c = 0xFD20; break;
+    default:           snprintf(b, n, "%s %s", op_tag(s_op), f); break;
+  }
+  if (s_op_pend != OP_N) c = 0xFFE0;                            /* a mode change is pending: yellow */
+  if (col) *col = c;
+}
+
+static void op_tick(uint32_t now)
+{
+  if (s_op_pend != OP_N && !op_tx() && (int32_t)(now - s_op_pend_ms) >= 0) {
+    op_mode_t m = s_op_pend; s_op_pend = OP_N;
+    op_request(m, "queued");
+  }
+}
+
+/* boot: the stored mode, once. I/Q modes now (the decimation waits for the
+ * stream header), on-chip modes 10 s later (the FG23 first boots into I/Q). */
+static void op_boot(void)
+{
+  int m = menu_settings()->rx_mode;
+  if (m < 0 || m >= OP_STORED_N) m = OP_APRS;
+  if (usbhost_usb_mode()) m = OP_IQ;
+  s_op = (op_mode_t)m;
+  DIAG.printf("OP: boot -> %s\n", op_name(s_op));
+  int rm = op_rm(s_op);
+  if (rm) { rm_req = rm; rm_req_thr = menu_settings()->adsb_thr; rm_req_ms = millis() + 10000u; }
+  else op_apply_iq();
+  ui_show(op_page(s_op));
 }
 
 #if SPY_ENABLE
@@ -2532,7 +2694,7 @@ static void deliver(const uint8_t *b)
     /* NOTE: h->fs_in_hz is the FG23 INPUT rate (400 ksps), NOT the rate
      * after decimation. The scale needs the ACTUAL output rate, otherwise
      * the panel would show +-200 kHz instead of 50 ksps. */
-    iq_fft_set_tuning(oled_khz * 1000u, st_sps_out);
+    iq_fft_set_tuning(op_khz() * 1000u, st_sps_out);
   }
 
   /* The FG23 packs the RAIL RSSI (dBm) into the UPPER 12 bits of fs_in_hz -
@@ -2601,7 +2763,7 @@ static void deliver(const uint8_t *b)
    * DDC decimates, so it also runs at 100 ksps (dual A+B, AISIQ2). */
   if (!usbhost_usb_mode() && cur_sps <= 100000u && ui_mode() == UI_PAGE_AIS) ais_mode_feed(iq, nsamp, cur_sps);
   /* parrot: its own NBFM demodulator on the NFM TX channel (50 ksps) */
-  if (parrot_on()) parrot_feed(iq, nsamp, cur_sps);
+  if (parrot_on() && !usbhost_usb_mode()) parrot_feed(iq, nsamp, cur_sps);
 
   /* --- (a) USB: the WHOLE block goes, header included. The PC side strips
    * the header; in return it can resynchronise on the magic at any time,
@@ -2959,17 +3121,28 @@ static void console_dispatch(const char *cmd)
   }
 #endif
   /* Mode switch without the buttons (field tests over TCP 2323) */
-  if (!strcmp(cmd, "AISGO"))  { ui_set_mode(UI_PAGE_AIS);  return; }
+  if (!strcmp(cmd, "AISGO"))  { op_request(OP_AIS_IQ, "AISGO");  return; }
+  if (!strncmp(cmd, "OP", 2) && (!cmd[2] || cmd[2] == ' ')) {      /* OP [n]: the operating mode */
+    if (cmd[2]) { int m = atoi(cmd + 3); if (m >= 0 && m < OP_N) op_request((op_mode_t)m, "console"); }
+    char l[32]; uint16_t c; op_label(l, sizeof l, &c);
+    DIAG.printf("OP: %s | %s | FG23 %s | rm %d | TX %s | parrot %s\n", op_name(op_mode()), l, rs_name(rs_get()->st),
+                rm_mode, op_tx() ? "on" : "off", parrot_on() ? "on" : "off");
+    for (int i = 0; i < OP_N; i++) DIAG.printf("  OP %d = %s\n", i, op_name((op_mode_t)i));
+    return;
+  }
   /* Radio mode (menu 3) and standalone NFM TX (menu 4), see rm_tick / nfm_cmd_play */
   if (!strncmp(cmd, "RXMODE", 6)) {
     int m = -1, thr = rm_thr;
-    if (sscanf(cmd + 6, "%d %d", &m, &thr) >= 1 && m >= 0 && m <= 3) { rm_req = m; rm_req_thr = thr; rm_req_ms = millis(); }
+    static const op_mode_t RX2OP[4] = { OP_IQ, OP_ADSB_CHIP, OP_AIS_CHIP, OP_AIS_IQ };
+    if (sscanf(cmd + 6, "%d %d", &m, &thr) >= 1 && m >= 0 && m <= 3) {
+      if (m == 1) menu_settings_rw()->adsb_thr = thr;
+      op_request(RX2OP[m], "RXMODE");
+    }
     else DIAG.printf("RXMODE <0 I/Q | 1 ADS-B chip | 2 AIS chip | 3 AIS I/Q> [ADS-B thr]  now: %s, thr %d\n", RM_NAME[rm_mode], rm_thr);
     return;
   }
-  if (!strcmp(cmd, "RMIQ")) {          /* last step of RXMODE 0: demods back from the AIS page, menu decimation */
-    if (ui_mode() == UI_PAGE_AIS) ui_set_mode(UI_PAGE_APRS);
-    menu_host_set_decim(menu_decim());
+  if (!strcmp(cmd, "OPAPPLY") || !strcmp(cmd, "RMIQ")) {   /* last step of an rm sequence: the mode's frequency + rate */
+    op_apply_iq();
     return;
   }
   if (!strncmp(cmd, "NFMPLAY", 7)) { nfm_cmd_play(cmd + 7); return; }
@@ -2977,7 +3150,7 @@ static void console_dispatch(const char *cmd)
   if (!strcmp(cmd, "NFMGO"))       { nfm_cmd_go(); return; }
   if (!strncmp(cmd, "NFMRX ", 6))  { nfm_rx_begin(cmd + 6); return; }   /* tools/nfm_upload.py */
   if (!strncmp(cmd, "FGL ", 4))    { cmdlink_send(cmd + 4); return; }    /* raw FG23 line (measurements: Nd, Nt, F...) */
-  if (!strncmp(cmd, "PARROT", 6))  { if (cmd[6]) parrot_enable(atoi(cmd + 6) != 0);
+  if (!strncmp(cmd, "PARROT", 6))  { if (cmd[6]) menu_host_parrot(atoi(cmd + 6) != 0);
                                      char b[24], l[24]; parrot_status(b, sizeof b); parrot_level(l, sizeof l);
                                      DIAG.printf("PARROT: %s, level %s, call %s\n", b, l, parrot_call()); return; }
   if (!strncmp(cmd, "NFMTONE", 7)) {   /* NFMTONE <Hz, 0 = carrier> <ms> <amp 0..8191 = 0..2.5 kHz> [dBm] [CTCSS 0.1 Hz] */
@@ -2987,7 +3160,7 @@ static void console_dispatch(const char *cmd)
     if (ms < 100 || ms > 600000 || amp < 0 || amp > 8191 || p < -40 || p > 20) { DIAG.println("NFMTONE: bad argument"); return; }
     nfm_seq_clear(); nfm_seq_tone(hz, ms, hz ? amp : 0);
     if (!nfm_seq_start(false)) { DIAG.printf("NFMTONE: %s\n", nfm_play_err()); return; }
-    nfm_key(nfm_menu_hz(), p, c, rm_mode != 0);
+    nfm_key(nfm_menu_hz(), p, c, rm_mode == 1 || rm_mode == 2);
     DIAG.printf("NFMTONE: %ld Hz, %ld ms, amp %ld (%ld Hz dev), %ld dBm\n", hz, ms, amp, amp * 2500 / 8191, p);
     return;
   }
@@ -3020,7 +3193,6 @@ static void console_dispatch(const char *cmd)
     /* AISHW<rest> -> FG23 "A<rest>" (A1, A0, AY, AF-120, AS24, ...) */
     char l[24];
     snprintf(l, sizeof l, "A%s", cmd[5] ? cmd + 5 : "1");
-    if (l[1] != '0' && ui_mode() != UI_PAGE_AIS) ui_set_mode(UI_PAGE_AIS);
     /* the on-chip path needs no stream: drop the AIS I/Q rate change that
      * entering the AIS mode queued. Its 'i' + 'i4' restart, sent between AC4000
      * and A1, left ID1's ADS-B monitor deaf (2026-11-25, 15:05-18:15). */
@@ -3031,16 +3203,14 @@ static void console_dispatch(const char *cmd)
   if (!strcmp(cmd, "AISDBG")) { ais_hw_dbg_toggle(); return; }
   if (!strcmp(cmd, "RSM")) { rs_log([](const char *l) { DIAG.println(l); }); return; }
   if (!strncmp(cmd, "AISIQ", 5)) {               /* I/Q AIS setup: AISIQ1 single A, AISIQ2 dual A+B, H<n>, S<hz> */
-    if ((cmd[5] == '1' || cmd[5] == '2') && ui_mode() != UI_PAGE_AIS) { ais_iq_cmd(cmd + 5); ui_set_mode(UI_PAGE_AIS); return; }
     ais_iq_cmd(cmd + 5);
     return;
   }
   if (!strncmp(cmd, "AISBENCH", 8)) {
-    if (atol(cmd + 8) > 0 && ui_mode() != UI_PAGE_AIS) ui_set_mode(UI_PAGE_AIS);
     ais_bench_cmd(cmd + 8, cmdlink_send);
     return;
   }
-  if (!strcmp(cmd, "APRSGO")) { ui_set_mode(UI_PAGE_APRS); return; }
+  if (!strcmp(cmd, "APRSGO")) { op_request(OP_APRS, "APRSGO"); return; }
   if (!strcmp(cmd, "U")) ui_ladder_diag();
   else if (!strcmp(cmd, "M")) { if (menu_is_open()) menu_close(); else menu_open(); }
   else if (cmd[0] == 'O' && (cmd[1] == '0' || cmd[1] == '1') && !cmd[2]) { oled_paused = (cmd[1] == '0'); DIAG.printf("OLED refresh %s\n", oled_paused ? "PAUSED" : "on"); }
@@ -3113,7 +3283,7 @@ extern "C" void menu_host_info(menu_host_info_t *o)
   o->heap_min_k = (uint32_t)(esp_get_minimum_free_heap_size() / 1024u);
   o->psram_k    = (uint32_t)(ESP.getFreePsram() / 1024u);
   o->uptime_s   = millis() / 1000u;
-  o->freq_khz   = oled_khz;
+  o->freq_khz   = op_khz();
   o->mode_live  = s_menu_mode;
 }
 
@@ -3126,7 +3296,7 @@ extern "C" void menu_host_set_mode(int mode)
   usbhost_set_mode(mode != 0);
   /* USB host mode: the demodulators are gated off in deliver() (CPU and the
    * USB path belong to the stream); the header shows "USB" as the mode. */
-  tft_set_page(ui_page_name(ui_page()), mode ? "USB" : ui_page_name(ui_mode()));
+  if (mode && op_mode() != OP_IQ) op_request(OP_IQ, "USB host");   /* the host owns the stream */
   DIAG.printf("MENU: mode = %s\n", mode ? "USB (demods off)" : "STANDALONE");
 }
 
@@ -3146,6 +3316,7 @@ static void menu_decim_cancel(void)
 static void menu_decim_tick(uint32_t now)
 {
   if (!s_decim_pending) return;
+  if (s_fm_active || fm_state != 0) return;        /* TX owns the link: keep the request */
   /* radio_sm: the FG23 is on-chip (or being put there) - an 'i'/'i<R>' now
    * would throw it out (ID1 2026-11-25). Keep the request until it is back in IQ. */
   if (rs_iq_locked()) return;
@@ -3174,6 +3345,7 @@ static void menu_decim_tick(uint32_t now)
 static uint32_t s_decim_verify_ms = 0;
 static void menu_decim_start_tick(uint32_t now)
 {
+  if (s_fm_active || fm_state != 0) return;        /* TX owns the link */
   if (rs_iq_locked()) { s_decim_start[0] = 0; s_decim_start_ms = 0; s_decim_verify[0] = 0; return; }
   /* 600 ms, not 150: with 150 the stream often stayed stopped after a
    * restart (R=8 -> 4, 2026-11-25) - the FG23 was still tearing the stream down */
@@ -3691,7 +3863,7 @@ void setup()
   }
   menu_apply_boot();
   boot_stage(14);
-  ui_apply_mode_tune();      /* APRS start mode -> 144.800, overrides the NVS freq */
+  op_boot();                 /* the stored operating mode: its frequency + rate (on-chip: 10 s later) */
   usbhost_init();
   DIAG.println("MENU: OK button opens it; console 'M' toggles it");
   boot_stage(99);
@@ -3877,6 +4049,7 @@ void loop()
   nfm_dry_tick(now);
   nfm_restart_tick(now);
   parrot_tick(now);
+  op_tick(now);
   rm_tick(now);
   fg23_stall_tick(now);
   usbhost_tick(now);
@@ -3918,9 +4091,17 @@ void loop()
   /* On a page change draw IMMEDIATELY, do not wait for the next period -
    * otherwise nothing happens for a second and a half after the button
    * press, and it would seem broken. */
-  if (ui_dirty()) {
-    ui_clear_dirty(); oled_force();
-    tft_set_page(ui_page_name(ui_page()), usbhost_usb_mode() ? "USB" : ui_page_name(ui_mode()));
+  if (ui_dirty()) { ui_clear_dirty(); oled_force(); }
+  /* the operating mode line on the TFT (and an OLED redraw when the mode / TX changes) */
+  {
+    static uint32_t lbl_ms = 0; static char lbl[24] = ""; static uint16_t lbl_c = 0; static int lbl_key = -1;
+    if (now - lbl_ms >= 200u) {
+      lbl_ms = now;
+      char l[24]; uint16_t c; op_label(l, sizeof l, &c);
+      if (strcmp(l, lbl) || c != lbl_c) { tft_set_mode(l, c); snprintf(lbl, sizeof lbl, "%s", l); lbl_c = c; }
+      int key = (int)op_mode() * 4 + (op_tx() ? 1 : 0) + (usbhost_usb_mode() ? 2 : 0);
+      if (key != lbl_key) { lbl_key = key; oled_force(); }
+    }
   }
   SECT(S_OLED, oled_tick(now));
 
@@ -3948,7 +4129,7 @@ void loop()
   scan_flush(now);
 #endif
   /* radio_sm: no F<kHz> while the FG23 decodes on-chip - it is applied when it is back in IQ */
-  if (rtl_pending && !rs_iq_locked() && now - rtl_last_tune_ms >= TUNE_RATE_MS) {
+  if (rtl_pending && !rs_iq_locked() && fm_state == 0 && !s_fm_active && now - rtl_last_tune_ms >= TUNE_RATE_MS) {   /* TX: keep it pending */
     rtl_pending = false;
     rtl_last_tune_ms = now;
     char cmd[16];

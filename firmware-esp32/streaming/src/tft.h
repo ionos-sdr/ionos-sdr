@@ -33,10 +33,9 @@ typedef struct {
 
 void tft_init(void);
 void tft_show(const tft_stat_t *s);      /* header, every 2 s */
-/* Current UI page and demod mode in the header (drawn at once, so a button
- * press has visible feedback - the UI pages themselves live on the OLED,
- * which the ionos-sdr-mini does not have). */
-void tft_set_page(const char *page, const char *mode);
+/* The operating mode line in the header (opmode.h op_label, e.g.
+ * "PRT 446.007 listen", red "TX 446.007 -15dBm"): drawn at once on a change. */
+void tft_set_mode(const char *label, uint16_t col);
 bool tft_ok(void);
 
 /* One scan row into the waterfall. Call from the same place as

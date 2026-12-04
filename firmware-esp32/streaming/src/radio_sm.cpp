@@ -18,7 +18,7 @@ typedef struct { uint32_t ms; rs_state_t from, to; char why[40]; } hist_t;
 static hist_t   s_hist[HIST_N];
 static uint32_t s_nhist = 0;
 
-static const char *NAMES[RS_N] = { "BOOT", "IQ", "SCAN", "AIS HW", "ADS-B HW", "SWITCH", "SILENT" };
+static const char *NAMES[RS_N] = { "BOOT", "IQ", "SCAN", "AIS HW", "ADS-B HW", "SWITCH", "SILENT", "TX" };
 const char *rs_name(rs_state_t st) { return (st < RS_N) ? NAMES[st] : "?"; }
 
 uint16_t rs_color(rs_state_t st)
@@ -30,6 +30,7 @@ uint16_t rs_color(rs_state_t st)
     case RS_ADSB_HW: return 0xFD20;   /* orange */
     case RS_SWITCH:  return 0xFFE0;   /* yellow */
     case RS_SILENT:  return 0xF800;   /* red */
+    case RS_TX:      return 0xF81F;   /* magenta */
     default:         return 0x7BEF;   /* grey */
   }
 }
@@ -102,6 +103,7 @@ static void evidence(rs_state_t obs, const char *what)
   s.last_blk_ms = now;
   s_obs = obs;
   if (s.st == obs) return;
+  if (s.st == RS_TX) return;                           /* TX: the link owner (fm_tick) ends it */
   if (s.st == RS_SWITCH) {
     if (obs == s.target) { char w[40]; snprintf(w, sizeof w, "FG23 confirmed (%s)", what); go(obs, w); }
     /* other blocks inside the window: the old mode's tail - wait (rs_tick decides) */
@@ -136,12 +138,23 @@ void rs_blk_hw(uint32_t f_center_hz, bool adsb, int noise_dbm)
 }
 
 /* ------------------------------------------------------------ time */
+/* signed differences: since_ms / last_blk_ms are stamped with millis() and can be
+ * a few ms AFTER the loop's 'now' - unsigned that read as ~49 days */
+static inline int32_t age(uint32_t now, uint32_t t) { int32_t d = (int32_t)(now - t); return d < 0 ? 0 : d; }
+
+void rs_tx(bool on)
+{
+  if (on) { s.target = RS_TX; go(RS_TX, "NBFM TX"); }
+  else if (s.st == RS_TX) want(RS_IQ, "TX end, link released");
+}
+
 void rs_tick(uint32_t now)
 {
-  uint32_t quiet = s.last_blk_ms ? now - s.last_blk_ms : now;
+  uint32_t quiet = s.last_blk_ms ? (uint32_t)age(now, s.last_blk_ms) : now;
+  if (s.st == RS_TX) return;
   if (s.st == RS_SWITCH) {
-    if (now - s.since_ms < SWITCH_MS) return;
-    if (s.last_blk_ms && now - s.last_blk_ms < SILENT_HW_MS && s_obs != RS_BOOT) {
+    if (age(now, s.since_ms) < (int32_t)SWITCH_MS) return;
+    if (s.last_blk_ms && quiet < SILENT_HW_MS && s_obs != RS_BOOT) {
       char w[40]; snprintf(w, sizeof w, "FG23 stayed, not %s", rs_name(s.target));
       go(s_obs, w);
     } else {
@@ -173,7 +186,7 @@ bool rs_iq_locked(void)
 
 uint32_t rs_freq_khz(void)
 {
-  rs_state_t st = (s.st == RS_SWITCH || s.st == RS_SILENT) ? s_obs : s.st;
+  rs_state_t st = (s.st == RS_SWITCH || s.st == RS_SILENT || s.st == RS_TX) ? s_obs : s.st;
   switch (st) {
     case RS_IQ:      return s.tune_khz;
     case RS_SCAN:

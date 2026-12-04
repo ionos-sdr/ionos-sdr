@@ -54,6 +54,7 @@ static float     s_pdb = -200.0f, s_floor = 0.0f;
 static bool      s_floor_ok = false;
 static int       s_above = 0;
 static uint32_t  s_below_ms = 0, s_open_ms = 0;
+static uint32_t  s_feed_ms = 0;                            /* last 50 ksps block: "deaf" detection */
 
 /* CTCSS detector: 25 kHz Hz-stream -> MA25 -> sum of 25 -> 1 kHz -> Goertzel x3 */
 static float     s_ma[25], s_ma_sum = 0.0f, s_dec_acc = 0.0f;
@@ -219,7 +220,7 @@ static bool rx_reset(void)
 
 static void tune_rx(uint32_t now)
 {
-  s_st = P_TUNE; s_t = now; s_floor_ok = false; s_above = 0; s_ign = false;
+  s_st = P_TUNE; s_t = now; s_feed_ms = now; s_floor_ok = false; s_above = 0; s_ign = false;
   parrot_host_tune(trimmed(parrot_hz(false)));
 }
 
@@ -252,7 +253,9 @@ void parrot_retune(void)
 /* one I/Q block: channel filter, /2, discriminator, squelch, CTCSS, recording */
 void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
 {
-  if (!s_on || sps != FS_IN || (s_st != P_LISTEN && s_st != P_REC)) return;
+  if (!s_on || sps != FS_IN) return;
+  s_feed_ms = millis();
+  if (s_st != P_LISTEN && s_st != P_REC) return;
   static int16_t aud[160], out[200];
   int na = 0;
   float pacc = 0.0f; int pn = 0;
@@ -419,6 +422,15 @@ void parrot_tick(uint32_t now)
   case P_REARM:
     if (now - s_t >= REARM_MS) { s_st = P_LISTEN; s_above = 0; s_floor_ok = false; PAR_OUT.println("PARROT: listening"); }
     break;
+  case P_LISTEN:
+    /* deaf: no 50 ksps I/Q for 4 s (someone retuned / changed the rate / the FG23
+     * stalled) - tune again instead of "listening" to nothing */
+    if ((int32_t)(now - s_feed_ms) > 4000) {
+      PAR_OUT.println("PARROT: no 50 ksps I/Q for 4 s - tuning again");
+      snprintf(s_last, sizeof s_last, "deaf: retuned");
+      tune_rx(now);
+    }
+    break;
   default: break;
   }
 }
@@ -489,7 +501,11 @@ static void web_parrot(void)
 {
   menu_settings_t *m = menu_settings_rw();
   char msg[48] = "";
-  if (s_srv->hasArg("save")) {
+  bool post = (s_srv->method() == HTTP_POST);
+  bool auth = (m->par_pin <= 0) || (s_srv->hasArg("auth") && atol(s_srv->arg("auth").c_str()) == m->par_pin);
+  if (s_srv->hasArg("save") && !post) snprintf(msg, sizeof msg, "use the form (POST)");
+  else if (s_srv->hasArg("save") && !auth) snprintf(msg, sizeof msg, "wrong PIN - nothing changed");
+  else if (s_srv->hasArg("save")) {
     m->par_band  = argl("band", 0, 1, m->par_band);
     m->par_ch    = argl("ch", 1, 16, m->par_ch);
     m->par_txhz  = arghz("tx", m->par_txhz);
@@ -510,8 +526,10 @@ static void web_parrot(void)
     if (s_srv->hasArg("call")) parrot_set_call(s_srv->arg("call").c_str());
     menu_save();
     bool on = argl("on", 0, 1, s_on ? 1 : 0) != 0;
-    if (on != s_on) parrot_enable(on); else parrot_retune();
     snprintf(msg, sizeof msg, "saved");
+    if (on && !s_on && m->par_pin <= 0) snprintf(msg, sizeof msg, "saved - set a PIN (menu 5) to switch it on from here");
+    else if (on != s_on) menu_host_parrot(on);
+    else parrot_retune();
   }
   char st[24], lv[24]; parrot_status(st, sizeof st); parrot_level(lv, sizeof lv);
   String h; h.reserve(6000);
@@ -523,7 +541,7 @@ static void web_parrot(void)
   snprintf(r, sizeof r, "<p><b>%s</b> &nbsp; status: %s, level %s dB, RX %.5f / TX %.5f MHz, last: %s</p>",
            msg, s_on ? st : "off", lv, parrot_hz(false) / 1e6, parrot_hz(true) / 1e6, s_last[0] ? s_last : "-");
   h += r;
-  h += "<form method=get action=/parrot><input type=hidden name=save value=1><table>";
+  h += "<form method=post action=/parrot><input type=hidden name=save value=1><table>";
   w_sel(h, "Parrot", "on", s_on ? 1 : 0, 2, o_onoff);
   snprintf(r, sizeof r, "<tr><td>Call</td><td><input name=call value='%s' size=10></td><td>Morse ID text</td></tr>", s_call); h += r;
   w_sel(h, "Band", "band", (int)m->par_band, 2, o_band);
@@ -543,7 +561,9 @@ static void web_parrot(void)
   w_int(h, "ID file #", "idfile", m->par_idfile, "MP3 number on the files page");
   w_int(h, "ID wpm", "wpm", m->par_wpm, "Morse speed");
   w_int(h, "DTMF PIN", "pin", m->par_pin, "0 = off; *PIN0# mute, *PIN1# on, *PIN2d# power -15+5d, *PIN3# ID, *PIN4# status");
-  h += F("</table><p><input type=submit value=Save></p></form><p><a href=/>MP3 files</a></p>");
+  h += F("<tr><td><b>PIN</b></td><td><input name=auth type=password size=8></td><td>the DTMF PIN; needed to save when one is set</td></tr>"
+         "</table><p><input type=submit value=Save></p></form>"
+         "<p>TX is allowed only in 144-146 MHz, 430-440 MHz and PMR446.</p><p><a href=/>MP3 files</a></p>");
   s_srv->send(200, "text/html", h);
 }
 
@@ -551,4 +571,5 @@ static void web_reg(void *srv)
 {
   s_srv = (WebServer *)srv;
   s_srv->on("/parrot", HTTP_GET, web_parrot);
+  s_srv->on("/parrot", HTTP_POST, web_parrot);
 }

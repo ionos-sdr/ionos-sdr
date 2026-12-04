@@ -19,6 +19,7 @@
 #include "nvs.h"
 #include "nfm_play.h"
 #include "parrot.h"
+#include "opmode.h"
 
 #ifndef MENU_OUT
 #define MENU_OUT Serial0
@@ -31,7 +32,7 @@ const int     MENU_DECIM_N = 5;
 /* defaults: standalone, R=8, LoRa-APRS, dim LED; I/Q mode, ADS-B thr 10;
  * NFM TX: file 1, PMR ch 1, MINIMUM power (-15: the PA floor is ~-14 dBm), no CTCSS, once */
 /* parrot: PMR ch 1 (free: 433.500), simplex, -15 dBm, no CTCSS, 60 s, 600 ms, 20 wpm, DTMF off */
-#define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 0, 10, 1, 1, -15, 0, 0, 0, 10, 1, 1, 1, 10, \
+#define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 1, 10, 1, 1, -15, 0, 0, 0, 10, 1, 1, 1, 10, \
                        0, 1, 433500000, 0, 433500000, -15, 0, 0, 60, 600, 20, 0 }
 static menu_settings_t s_set = SET_DEFAULTS;
 static bool     s_nvs_dirty = false;
@@ -51,7 +52,14 @@ static void nvs_load(void)
   nvs_get_i32(h, "led",   &s_set.led_bright);
   nvs_get_i32(h, "fft",   &s_set.fft_idx);
   nvs_get_i32(h, "bl",    &s_set.bl_pct);
-  nvs_get_i32(h, "rxm",   &s_set.rx_mode);
+  /* the operating mode (opmode.h order); before 2026-12-04 "rxm" held the radio
+   * mode 0 I/Q (the UI then started APRS), 1 ADS-B chip, 2 AIS chip, 3 AIS I/Q */
+  if (nvs_get_i32(h, "opm", &s_set.rx_mode) != ESP_OK) {
+    int32_t old = 0;
+    nvs_get_i32(h, "rxm", &old);
+    static const int32_t OLD2OP[4] = { OP_APRS, OP_ADSB_CHIP, OP_AIS_CHIP, OP_AIS_IQ };
+    s_set.rx_mode = (old >= 0 && old <= 3) ? OLD2OP[old] : OP_APRS;
+  }
   nvs_get_i32(h, "athr",  &s_set.adsb_thr);
   nvs_get_i32(h, "nf",    &s_set.nfm_file);
   nvs_get_i32(h, "nch",   &s_set.nfm_ch);
@@ -95,7 +103,7 @@ static void nvs_load(void)
   if (s_set.par_dly < 200 || s_set.par_dly > 5000) s_set.par_dly = 600;
   if (s_set.par_wpm < 5 || s_set.par_wpm > 40) s_set.par_wpm = 20;
   if (s_set.par_pin < 0 || s_set.par_pin > 9999) s_set.par_pin = 0;
-  if (s_set.rx_mode < 0 || s_set.rx_mode > 3) s_set.rx_mode = 0;
+  if (s_set.rx_mode < 0 || s_set.rx_mode >= OP_STORED_N) s_set.rx_mode = OP_APRS;
   if (s_set.adsb_thr < 4 || s_set.adsb_thr > 40) s_set.adsb_thr = 10;
   if (s_set.nfm_file < 1 || s_set.nfm_file > 16) s_set.nfm_file = 1;
   if (s_set.nfm_ch < 1 || s_set.nfm_ch > 16) s_set.nfm_ch = 1;
@@ -119,7 +127,7 @@ static void nvs_save(void)
   nvs_set_i32(h, "led",   s_set.led_bright);
   nvs_set_i32(h, "fft",   s_set.fft_idx);
   nvs_set_i32(h, "bl",    s_set.bl_pct);
-  nvs_set_i32(h, "rxm",   s_set.rx_mode);
+  nvs_set_i32(h, "opm",   s_set.rx_mode);
   nvs_set_i32(h, "athr",  s_set.adsb_thr);
   nvs_set_i32(h, "nf",    s_set.nfm_file);
   nvs_set_i32(h, "nch",   s_set.nfm_ch);
@@ -153,9 +161,10 @@ static void mark_dirty(uint32_t now) { s_nvs_dirty = true; s_nvs_dirty_ms = now;
 
 /* ===================== apply functions ================================ */
 static void apply_mode(void)  { menu_host_set_mode((int)s_set.mode); }
-static void apply_decim(void) { menu_host_set_decim(MENU_DECIM[s_set.decim_idx]); }
+/* menu 6 frequency / rate belong to the I/Q SDR (and CW) mode: applied only when it runs */
+static void apply_decim(void) { op_reapply(); }
 int32_t menu_decim(void) { return MENU_DECIM[s_set.decim_idx]; }
-static void apply_freq(void)  { menu_host_tune((uint32_t)s_set.freq_khz); }
+static void apply_freq(void)  { op_reapply(); }
 static void apply_fft(void)   { menu_host_console(s_set.fft_idx ? "Fset n=2048" : "Fset n=1024"); }
 static void apply_led(void)
 {
@@ -175,12 +184,15 @@ static void act_factory(void)
   s_set = d;
   s_set.nfm_trim = trim;
   nvs_save();
-  apply_led(); apply_fft(); apply_decim(); apply_freq(); apply_mode();
-  menu_host_rx_mode(0, s_set.adsb_thr, false);
+  apply_led(); apply_fft(); apply_mode();
+  op_request((op_mode_t)s_set.rx_mode, "factory reset");
 }
 
 /* ---- radio mode, NFM TX ---- */
-static void apply_rx(void) { menu_host_rx_mode((int)s_set.rx_mode, (int)s_set.adsb_thr, false); }
+/* RADIO MODE: the enum steps on every key - the change is applied 1.2 s after the last one */
+static void apply_rx(void)  { op_request_later((op_mode_t)s_set.rx_mode, 1200); }
+static void apply_thr(void) { if (op_mode() == OP_ADSB_CHIP) op_request(OP_ADSB_CHIP, "ADS-B thr"); }
+void menu_set_op(int m) { if (m >= 0 && m < OP_STORED_N && s_set.rx_mode != m) { s_set.rx_mode = m; mark_dirty(millis()); } }
 /* PMR446 CTCSS codes 1..38, 0.1 Hz */
 static const int16_t CTCSS_DHZ[39] = { 0, 670, 719, 744, 770, 797, 825, 854, 885, 915, 948, 974, 1000, 1035,
   1072, 1109, 1148, 1188, 1230, 1273, 1318, 1365, 1413, 1462, 1514, 1567, 1622, 1679, 1738, 1799, 1862,
@@ -217,7 +229,7 @@ int menu_ctcss_dhz(int idx) { return (idx >= 0 && idx < 39) ? CTCSS_DHZ[idx] : 0
 
 /* ---- parrot (never stored on: off at every boot) ---- */
 static int32_t s_par_on = 0;
-static void apply_par_on(void) { menu_host_parrot((int)s_par_on); }
+static void apply_par_on(void) { menu_host_parrot((int)s_par_on); s_par_on = (op_mode() == OP_PARROT); }
 static void apply_par_rf(void) { parrot_retune(); }
 static void apply_par_split(void)
 {
@@ -271,7 +283,8 @@ static const char *g_update(char *b, int n)  { snprintf(b, n, "n/a"); return b; 
 static const char *g_ssid(char *b, int n)    { snprintf(b, n, "%s", (s_info.ssid && s_info.ssid[0]) ? s_info.ssid : "-"); return b; }
 static const char *g_ip(char *b, int n)      { snprintf(b, n, "%s", s_info.ip ? s_info.ip : "-"); return b; }
 static const char *g_wrssi(char *b, int n)   { if (s_info.wifi_rssi == 0) snprintf(b, n, "down"); else snprintf(b, n, "%ddBm", s_info.wifi_rssi); return b; }
-static const char *g_rate(char *b, int n)    { snprintf(b, n, "%ldksps", (long)(400000 / MENU_DECIM[s_set.decim_idx] / 1000)); return b; }
+static const char *g_rate(char *b, int n)    { snprintf(b, n, "%luk now", (unsigned long)(s_info.sps / 1000u)); return b; }
+static const char *g_op(char *b, int n)      { snprintf(b, n, "%s", op_name(op_mode())); return b; }
 
 static const char *g_fg23(char *b, int n)    { menu_host_fg23_state(b, n); return b; }
 static const char *g_nfm_name(char *b, int n){ const char *f = nfm_file_name((int)s_set.nfm_file - 1); snprintf(b, n, "%s", f ? f : "(none)"); return b; }
@@ -287,13 +300,13 @@ static const char *g_nfm_web(char *b, int n) { snprintf(b, n, ":%d %luk", NFM_HT
 static const char *g_par_st(char *b, int n)  { parrot_status(b, n); return b; }
 static const char *g_par_lvl(char *b, int n) { parrot_level(b, n); return b; }
 static const char *g_par_call(char *b, int n){ snprintf(b, n, "%s", parrot_call()); return b; }
-static const char *g_par_tx(char *b, int n)  { uint32_t f = parrot_hz(true);  snprintf(b, n, "%lu.%04lu", (unsigned long)(f / 1000000u), (unsigned long)((f % 1000000u + 50u) / 100u)); return b; }
+static const char *g_par_tx(char *b, int n)  { uint32_t f = parrot_hz(true);  snprintf(b, n, "%lu.%04lu%s", (unsigned long)(f / 1000000u), (unsigned long)((f % 1000000u + 50u) / 100u), op_tx_allowed(f) ? "" : "!"); return b; }
 static const char *g_par_rx(char *b, int n)  { uint32_t f = parrot_hz(false); snprintf(b, n, "%lu.%04lu", (unsigned long)(f / 1000000u), (unsigned long)((f % 1000000u + 50u) / 100u)); return b; }
 static const char *g_par_web(char *b, int n) { snprintf(b, n, ":%d/parrot", NFM_HTTP_PORT); return b; }
 
 /* ---- enum option tables ---- */
 static const char *const OPT_MODE[]  = { "STANDALONE", "USB" };
-static const char *const OPT_RX[]    = { "I/Q SDR", "ADS-B chip", "AIS chip", "AIS I/Q" };
+static const char *const OPT_RX[]    = { "I/Q SDR", "APRS iGate", "CW", "AIS I/Q", "AIS chip", "ADS-B chip" };   /* opmode.h order */
 static const char *const OPT_DECIM[] = { "2", "4", "8", "16", "32" };
 static const char *const OPT_FFT[]   = { "1024", "2048" };
 
@@ -330,7 +343,8 @@ static const mi_t M_WIFI[] = {
 };
 static const mi_t M_SDR[] = {
   { "Mode",      MI_ENUM, NULL, 0, NULL, apply_mode,  &s_set.mode,      OPT_MODE,  2 },
-  { "Freq kHz",  MI_INT,  NULL, 0, NULL, apply_freq,  &s_set.freq_khz,  NULL, 0, 100000, 1000000, 1, 25 },
+  { "SDR kHz",   MI_INT,  NULL, 0, NULL, apply_freq,  &s_set.freq_khz,  NULL, 0, 100000, 1000000, 1, 25 },
+  { "Now",       MI_VALUE, NULL, 0, g_freq },
   { "Decim R",   MI_ENUM, NULL, 0, NULL, apply_decim, &s_set.decim_idx, OPT_DECIM, 5 },
   { "Rate",      MI_VALUE, NULL, 0, g_rate },
   { "FFT",       MI_ENUM, NULL, 0, NULL, apply_fft,   &s_set.fft_idx,   OPT_FFT,   2 },
@@ -341,9 +355,10 @@ static const mi_t M_SYS[] = {
   { "Factory reset", MI_ACTION, NULL, 0, NULL, act_factory },
 };
 static const mi_t M_RADIO[] = {
-  { "Mode",      MI_ENUM,  NULL, 0, NULL, apply_rx, &s_set.rx_mode,  OPT_RX, 4 },
-  { "ADS-B thr", MI_INT,   NULL, 0, NULL, apply_rx, &s_set.adsb_thr, NULL, 0, 4, 40, 1, 5 },
+  { "Mode",      MI_ENUM,  NULL, 0, NULL, apply_rx, &s_set.rx_mode,  OPT_RX, OP_STORED_N },
+  { "Running",   MI_VALUE, NULL, 0, g_op },
   { "FG23",      MI_VALUE, NULL, 0, g_fg23 },
+  { "ADS-B thr", MI_INT,   NULL, 0, NULL, apply_thr, &s_set.adsb_thr, NULL, 0, 4, 40, 1, 5 },
 };
 static const mi_t M_NFM[] = {
   { "File #",    MI_INT,   NULL, 0, NULL, apply_nfm_live, &s_set.nfm_file,  NULL, 0, 1, NFM_MAX_FILES, 1, 4 },
@@ -484,12 +499,8 @@ void menu_apply_boot(void)
 {
   apply_led();
   apply_fft();
-  /* decim/freq: applied by the host at the first stream start (menu_host_set_decim is
-   * ESP-state aware); the mode is UI-M4 territory. */
-  apply_decim();
-  apply_freq();
   apply_mode();
-  menu_host_rx_mode((int)s_set.rx_mode, (int)s_set.adsb_thr, true);   /* deferred 10 s; never transmits */
+  /* frequency, rate and radio mode: opmode's op_boot() (main.cpp setup), once */
 }
 
 bool menu_is_open(void) { return s_depth >= 0; }
@@ -566,12 +577,6 @@ void menu_key(menu_key_t k, uint32_t now)
       if (!it) break;
       switch (it->type) {
         case MI_SUB:
-          if (it->sub == M_SDR) {
-            /* show the frequency the radio is on now (a mode page, the NFM TX or the
-             * parrot may have retuned it), not the last one typed in here */
-            menu_host_info(&s_info); s_info_ms = now;
-            if (s_info.freq_khz >= 100000 && s_info.freq_khz <= 1000000) s_set.freq_khz = (int32_t)s_info.freq_khz;
-          }
           push_level(it->sub, it->nsub, it->label); break;
         case MI_ACTION: if (it->act) it->act(); MENU_OUT.printf("MENU: action %s\n", it->label); break;
         case MI_INT:    s_editing = true; s_edit_backup = *it->val; draw_level(); break;
@@ -604,6 +609,7 @@ void menu_tick(uint32_t now)
   /* signed: menu_open() stamps millis(), which can be 1 ms past the loop's
    * 'now' - unsigned that was ~49 days of idle and closed the menu at once */
   if ((int32_t)(now - s_last_key_ms) >= (int32_t)MENU_IDLE_MS) { MENU_OUT.println("MENU: idle close"); menu_close(); return; }
+  s_par_on = (op_mode() == OP_PARROT);                       /* live, whoever switched it */
   if (s_has_values && now - s_info_ms >= 1000) {
     info_refresh(now);
     const level_t *L = &s_stack[s_depth];

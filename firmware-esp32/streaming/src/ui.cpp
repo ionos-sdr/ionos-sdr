@@ -14,6 +14,7 @@
 #include "esp_adc/adc_oneshot.h"
 #include "menu.h"
 #include "board.h"
+#include "opmode.h"
 
 /* ==================== CONFIG ==================== */
 
@@ -24,7 +25,6 @@
 #define UI_LONG_MS        800
 #define UI_IDLE_BACK_MS   20000       /* back to STATUS after inactivity */
 
-#define UI_DEFAULT_MODE   UI_PAGE_APRS
 
 /* ==================== THE MENU TABLE ====================
  * This is the ONLY place where the pages exist. A new demodulator gets a
@@ -56,22 +56,21 @@ static const ui_entry_t UI_TABLE[UI_PAGE_COUNT] = {
 /* ==================== STATE ==================== */
 
 static ui_page_t s_page = UI_PAGE_STATUS;
-static ui_page_t s_mode = UI_PAGE_STATUS;
 static bool      s_dirty = true;
 
-/* Tune to the running mode's channel, if it has one. */
-static void ui_mode_tune(void)
+/* The running demodulator is the operating mode's (opmode.h) - the pages are
+ * only views of it. 2026-12-04: paging used to switch and retune the radio
+ * (a parrot went deaf, a USB host's stream was retuned by a button). */
+ui_page_t ui_mode(void)
 {
-  uint32_t k = UI_TABLE[s_mode].tune_khz;
-  /* AIS owns its stream rate too: dual A+B needs 100 ksps (R=4) at 162.000;
-   * the other demod modes go back to the menu's rate */
-  if (s_mode == UI_PAGE_AIS) { k = ais_mode_tune_khz(); menu_host_set_decim(ais_mode_decim()); }
-  else if (UI_TABLE[s_mode].is_demod) menu_host_set_decim(menu_decim());
-  if (k && menu_host_tune(k))
-    Serial0.printf("UI: %s -> tuning %lu.%03lu MHz\n", UI_TABLE[s_mode].name,
-                   (unsigned long)(k / 1000), (unsigned long)(k % 1000));
+  switch (op_mode()) {
+    case OP_APRS:     return UI_PAGE_APRS;
+    case OP_CW:       return UI_PAGE_CW;
+    case OP_AIS_IQ:
+    case OP_AIS_CHIP: return UI_PAGE_AIS;
+    default:          return UI_PAGE_STATUS;
+  }
 }
-void ui_apply_mode_tune(void) { ui_mode_tune(); }
 
 static bool      s_btn_stable = false;   /* true = pressed */
 static bool      s_btn_raw = false;
@@ -98,40 +97,22 @@ static void ui_set_page(ui_page_t p, uint32_t now)
   s_last_activity_ms = now;
 }
 
-/* Next page. Not-yet-ready demodulators are NOT skipped: they remain
- * visible to show what is planned — they only report that they are not
- * implemented yet and do not switch a mode. */
-static void ui_next(uint32_t now)
+/* Next / previous page: a VIEW change only (the mode is opmode's). Pages of
+ * demodulators that are not implemented yet are skipped. A demod page paged
+ * to by hand is pinned: no return to STATUS on inactivity. */
+static void ui_step(int dir, uint32_t now)
 {
-  ui_page_t p = (ui_page_t)((s_page + 1) % UI_PAGE_COUNT);
-  ui_set_page(p, now);
-
-  if (UI_TABLE[p].is_demod && UI_TABLE[p].ready) {
-    if (s_mode != p) {
-      s_mode = p;
-      Serial0.printf("\nUI: mode -> %s\n", UI_TABLE[p].name);
-      ui_mode_tune();
-    }
+  ui_page_t p = s_page;
+  for (int k = 0; k < UI_PAGE_COUNT; k++) {
+    p = (ui_page_t)((p + UI_PAGE_COUNT + dir) % UI_PAGE_COUNT);
+    if (UI_TABLE[p].ready) break;
   }
-  s_hold_until_ms = 0;
-
-  /* Pin ONLY when the user paged to a ready demod page manually. */
-  s_demod_pinned = (UI_TABLE[p].is_demod && UI_TABLE[p].ready);
-}
-
-/* Previous page (ionos-sdr-mini LEFT / UP). Same rules as ui_next. */
-static void ui_prev(uint32_t now)
-{
-  ui_page_t p = (ui_page_t)((s_page + UI_PAGE_COUNT - 1) % UI_PAGE_COUNT);
   ui_set_page(p, now);
-  if (UI_TABLE[p].is_demod && UI_TABLE[p].ready && s_mode != p) {
-    s_mode = p;
-    Serial0.printf("\nUI: mode -> %s\n", UI_TABLE[p].name);
-    ui_mode_tune();
-  }
   s_hold_until_ms = 0;
-  s_demod_pinned = (UI_TABLE[p].is_demod && UI_TABLE[p].ready);
+  s_demod_pinned = UI_TABLE[p].is_demod;
 }
+static void ui_next(uint32_t now) { ui_step(+1, now); }
+static void ui_prev(uint32_t now) { ui_step(-1, now); }
 
 #if BRD_BTN_LADDER
 /* ionos-sdr-mini: two ADC1 ladders, 10 k pull-up to 3V3, buttons to GND via
@@ -195,12 +176,9 @@ void ui_ladder_diag(void)
 void ui_ladder_diag(void) { Serial0.println("UI: no ladder on this board"); }
 #endif
 
-static void ui_stop_demod(uint32_t now)
+/* short BACK: back to the STATUS view; nothing is stopped */
+static void ui_home(uint32_t now)
 {
-  if (s_mode != UI_PAGE_STATUS) {
-    Serial0.printf("\nUI: %s stopped\n", UI_TABLE[s_mode].name);
-    s_mode = UI_PAGE_STATUS;
-  }
   s_demod_pinned = false;
   ui_set_page(UI_PAGE_STATUS, now);
 }
@@ -219,21 +197,15 @@ void ui_init(void)
 #endif
   s_btn_raw = s_btn_stable = false;
   s_page = UI_PAGE_STATUS;
-  s_mode = UI_DEFAULT_MODE;
   s_dirty = true;
 
 #if BRD_BTN_LADDER
-  Serial0.printf("UI: ladder buttons GPIO%d/%d, start page %s, start mode %s\n",
-                 BRD_BTN_A_PIN, BRD_BTN_B_PIN, UI_TABLE[UI_PAGE_STATUS].name,
-                 UI_TABLE[s_mode].name);
-  Serial0.println("UI: OK/RIGHT/DOWN = next page, LEFT/UP = previous, "
-                  "BACK or any long press = demod off + back to status");
+  Serial0.printf("UI: ladder buttons GPIO%d/%d\n", BRD_BTN_A_PIN, BRD_BTN_B_PIN);
+  Serial0.println("UI: OK = menu, LEFT/RIGHT = page (view only), BACK = status page, "
+                  "long BACK = stop every TX, parrot off, I/Q SDR");
 #else
-  Serial0.printf("UI: button GPIO%d, start page %s, start mode %s\n",
-                 UI_BTN_PIN, UI_TABLE[UI_PAGE_STATUS].name,
-                 UI_TABLE[s_mode].name);
-  Serial0.println("UI: short press = next page, "
-                  "long = demod off + back to status");
+  Serial0.printf("UI: button GPIO%d\n", UI_BTN_PIN);
+  Serial0.println("UI: short press = next page, long = stop every TX, I/Q SDR");
 #endif
 }
 
@@ -278,7 +250,7 @@ void ui_tick(uint32_t now)
           s_last_activity_ms = now;
         } else {
           switch (s_btn_id) {
-            case BTN_BACK:  ui_stop_demod(now); break;
+            case BTN_BACK:  ui_home(now); break;
             case BTN_OK:    menu_open(); s_last_activity_ms = now; break;
             case BTN_LEFT:  ui_prev(now); break;
             case BTN_RIGHT: ui_next(now); break;
@@ -307,8 +279,9 @@ void ui_tick(uint32_t now)
     if (menu_is_open()) { Serial0.println("UI: long BACK -> menu closed"); menu_close(); } else
 #endif
     {
-      Serial0.println("UI: long press -> demod off, status page");
-      ui_stop_demod(now);
+      Serial0.println("UI: long press -> stop all, I/Q SDR");
+      op_panic("long BACK");
+      ui_home(now);
     }
   }
 
@@ -333,31 +306,24 @@ void ui_tick(uint32_t now)
 
 void ui_flash(ui_page_t p, uint32_t hold_ms)
 {
-  if (s_mode != p) return;            /* only if that mode is actually running */
+  if (ui_mode() != p) return;         /* only if that mode is actually running */
   uint32_t now = millis();
   ui_set_page(p, now);
   s_hold_until_ms = now + hold_ms;
 }
 
-/* Switch the running demodulator from code (console AISGO/APRSGO): same
- * effect as paging to it by hand — mode, page, pin, tuning. */
-void ui_set_mode(ui_page_t p)
+/* Show a page (opmode, after a mode change: the new demod's page) */
+void ui_show(ui_page_t p)
 {
-  if (p >= UI_PAGE_COUNT || !UI_TABLE[p].is_demod || !UI_TABLE[p].ready) return;
+  if (p >= UI_PAGE_COUNT) return;
   uint32_t now = millis();
   ui_set_page(p, now);
   s_hold_until_ms = 0;
-  if (s_mode != p) {
-    s_mode = p;
-    Serial0.printf("\nUI: mode -> %s\n", UI_TABLE[p].name);
-  }
-  s_demod_pinned = true;
-  ui_mode_tune();
+  s_demod_pinned = UI_TABLE[p].is_demod;
 }
 
 ui_page_t   ui_page(void)                 { return s_page; }
-ui_page_t   ui_mode(void)                 { return s_mode; }
 bool        ui_page_ready(ui_page_t p)    { return UI_TABLE[p].ready; }
 const char *ui_page_name(ui_page_t p)     { return UI_TABLE[p].name; }
 bool        ui_dirty(void)                { return s_dirty; }
-void        ui_clear_dirty(void)          { s_dirty = false; }
+void        ui_clear_dirty(void)          { s_dirty = false; }

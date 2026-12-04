@@ -34,6 +34,7 @@ typedef enum {
   RS_ADSB_HW,    /* FG23 Mode S monitor (AC4000 + A1 + AM<thr>), MS1 records */
   RS_SWITCH,     /* a command went out, waiting for the FG23's blocks to confirm */
   RS_SILENT,     /* no blocks: stream stopped, FG23 hung or in reset */
+  RS_TX,         /* NBFM TX ('N'/'N2' sent): no blocks on purpose until the link is released */
   RS_N
 } rs_state_t;
 
@@ -63,6 +64,7 @@ void             rs_blk_iq(uint32_t decim, uint32_t fs_in, int rf_dbm);
 void             rs_blk_scan(uint32_t cf_hz, uint32_t span_hz);
 void             rs_blk_hw(uint32_t f_center_hz, bool adsb, int noise_dbm);
 void             rs_tick(uint32_t now_ms);
+void             rs_tx(bool on);        /* fm_tick: 'N' sent / link released */
 const rs_info_t *rs_get(void);
 const char      *rs_name(rs_state_t s);                          /* "IQ", "ADS-B HW", ... */
 bool             rs_onchip(void);       /* AIS_HW / ADSB_HW, or switching towards one */

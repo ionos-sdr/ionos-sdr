@@ -36,7 +36,7 @@ typedef struct {
   int32_t led_bright;    /* WS2812 peak brightness 0..255 (0 = off) */
   int32_t fft_idx;       /* 0 = 1024, 1 = 2048 */
   int32_t bl_pct;        /* backlight % (reserved, UI-M5) */
-  int32_t rx_mode;       /* 0 I/Q SDR, 1 ADS-B chip, 2 AIS chip, 3 AIS I/Q (main.cpp rm_tick) */
+  int32_t rx_mode;       /* operating mode at boot, opmode.h order 0..5 (NVS "opm") */
   int32_t adsb_thr;      /* FG23 Mode S monitor threshold (AM<thr>) */
   int32_t nfm_file;      /* NFM TX: file number, 1-based, in nfm_play's alphabetical list */
   int32_t nfm_ch;        /* PMR446 channel 1..16 */
@@ -66,6 +66,7 @@ typedef struct {
 void menu_set_nfm_trim(int32_t hz);    /* console NFMTRIM: set + save */
 menu_settings_t *menu_settings_rw(void);  /* web page / DTMF: change, then menu_save() */
 void menu_save(void);
+void menu_set_op(int m);              /* opmode: the boot mode (NVS, saved 2 s later) */
 
 extern const int32_t MENU_DECIM[];     /* 2,4,8,16,32 */
 extern const int     MENU_DECIM_N;

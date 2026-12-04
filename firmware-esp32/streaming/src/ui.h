@@ -3,31 +3,21 @@
  * ui.h — button + menu state machine on the ESP32-S3
  *   Copyright (c) 2026 Zoltan Doczi HA7DCD
  *
- * ================== TWO SEPARATE CONCEPTS ==================
+ * ================== PAGES ARE VIEWS ==================
  *
- * The menu DELIBERATELY has two concepts, not one:
+ *   PAGE          - what is on the display. LEFT/RIGHT page; an incoming
+ *                   packet flashes its page forward; after inactivity it
+ *                   returns to STATUS (a demod page paged to by hand stays).
+ *   MODE          - which demodulator runs: NOT the UI's. It follows the
+ *                   operating mode (opmode.h: menu 3 RADIO MODE, menu 5
+ *                   PARROT, console). Paging never retunes the radio.
  *
- *   PAGE          — what is currently on the display. It may change on its
- *                   own: on packet reception it jumps forward, after
- *                   inactivity it returns to the status page.
- *   MODE          — which demodulator is RUNNING. This is STICKY: paging
- *                   over to the status page does not stop the APRS decoder;
- *                   it keeps decoding and keeps gating.
+ * ================== THE BUTTONS ==================
  *
- * If the two were one, the iGate would be stopped every time the IP is
- * checked. That is exactly the kind of silent side effect to be avoided.
+ *   OK            - menu.     LEFT / RIGHT - page.     BACK - STATUS page.
+ *   long BACK     - stop every transmission, parrot off, I/Q SDR (panic).
  *
- * ================== THE BUTTON ==================
- *
- *   short press   — next page. Reaching a demodulator page TURNS ON that
- *                   mode.
- *   long press    — the demodulator is TURNED OFF (idle) and the display
- *                   returns to the status page. One gesture frees the CPU
- *                   when something else is being measured.
- *
- * On the Heltec V3 this is the PRG button on GPIO0. Strapping pin: do NOT
- * hold it during POWER-UP, or the chip enters download mode. At run time it
- * is a plain input with pull-up, active low.
+ * On the Heltec V3 the single PRG button (GPIO0) pages; long = panic.
  *
  * ================== EXTENDING ==================
  *
@@ -62,11 +52,8 @@ typedef enum {
 #define UI_APRS_KHZ  144800u
 
 void ui_init(void);
-/* Tune to the running mode's own channel (APRS: UI_APRS_KHZ). Call once at
- * boot AFTER menu_apply_boot(), so it overrides the NVS frequency. */
-void ui_apply_mode_tune(void);
-/* Switch the running demodulator from code (console AISGO / APRSGO). */
-void ui_set_mode(ui_page_t p);
+/* Show a page (opmode: the new mode's page after a mode change). */
+void ui_show(ui_page_t p);
 void ui_ladder_diag(void);   /* console U: button ladder mV (ionos-sdr-mini) */
 
 /* From the main loop, every iteration. Handles the button and the idle
@@ -76,7 +63,7 @@ void ui_tick(uint32_t now_ms);
 /* The currently visible page. */
 ui_page_t ui_page(void);
 
-/* The RUNNING demodulator. UI_PAGE_STATUS = none. */
+/* The RUNNING demodulator, from the operating mode (opmode.h). UI_PAGE_STATUS = none. */
 ui_page_t ui_mode(void);
 
 /* Whether this demodulator is implemented, or only a placeholder. */
@@ -93,4 +80,4 @@ void ui_flash(ui_page_t p, uint32_t hold_ms);
 bool ui_dirty(void);
 void ui_clear_dirty(void);
 
-#endif /* UI_H */
+#endif /* UI_H */

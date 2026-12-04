@@ -573,16 +573,16 @@ void tft_show(const tft_stat_t *s)
     lcd_unlock();
 }
 
-void tft_set_page(const char *page, const char *mode)
+/* The operating mode line (opmode.h op_label): x 120..239, 20 chars, under the IP */
+void tft_set_mode(const char *label, uint16_t col)
 {
     if (!s_ok) return;
-    char v[32], b[20];
-    snprintf(v, sizeof v, "%s>%s", page ? page : "-", mode ? mode : "-");
-    snprintf(b, sizeof b, "%-15.15s", v);           /* 15 chars, no wrap (see tft_show) */
+    char b[24];
+    snprintf(b, sizeof b, "%-20.20s", label ? label : "");
     lcd_lock();
     lcd.setTextSize(1);
-    lcd.setTextColor(TFT_CYAN, TFT_BLACK);
-    lcd.setCursor(150, 11);
+    lcd.setTextColor(col, TFT_BLACK);
+    lcd.setCursor(120, 11);
     lcd.print(b);
     lcd_unlock();
 }
