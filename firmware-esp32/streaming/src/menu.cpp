@@ -480,10 +480,14 @@ void menu_key(menu_key_t k, uint32_t now)
 
   switch (k) {
     case MK_UP:
+      if (L->n <= 0) break;
       if (L->sel > 0) { L->sel--; if (L->sel < L->top) { L->top = L->sel; draw_level(); } else { draw_row(L, L->sel + 1); draw_row(L, L->sel); } }
+      else { L->sel = L->n - 1; L->top = (L->n > ROWS) ? L->n - ROWS : 0; draw_level(); }   /* wrap to the last */
       break;
     case MK_DOWN:
+      if (L->n <= 0) break;
       if (L->sel < L->n - 1) { L->sel++; if (L->sel >= L->top + ROWS) { L->top = L->sel - ROWS + 1; draw_level(); } else { draw_row(L, L->sel - 1); draw_row(L, L->sel); } }
+      else { L->sel = 0; L->top = 0; draw_level(); }                                          /* wrap to the first */
       break;
     case MK_BACK:
       if (s_depth == 0) menu_close(); else { s_depth--; draw_level(); }
@@ -491,7 +495,14 @@ void menu_key(menu_key_t k, uint32_t now)
     case MK_OK:
       if (!it) break;
       switch (it->type) {
-        case MI_SUB:    push_level(it->sub, it->nsub, it->label); break;
+        case MI_SUB:
+          if (it->sub == M_SDR) {
+            /* show the frequency the radio is on now (a mode page, the NFM TX or the
+             * parrot may have retuned it), not the last one typed in here */
+            menu_host_info(&s_info); s_info_ms = now;
+            if (s_info.freq_khz >= 100000 && s_info.freq_khz <= 1000000) s_set.freq_khz = (int32_t)s_info.freq_khz;
+          }
+          push_level(it->sub, it->nsub, it->label); break;
         case MI_ACTION: if (it->act) it->act(); MENU_OUT.printf("MENU: action %s\n", it->label); break;
         case MI_INT:    s_editing = true; s_edit_backup = *it->val; draw_level(); break;
         case MI_ENUM:   *it->val = (*it->val + 1) % it->nopts; item_changed(it, now); draw_level(); break;
