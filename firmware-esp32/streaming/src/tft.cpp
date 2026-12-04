@@ -410,8 +410,18 @@ void tft_init(void)
     pinMode(PIN_BL, OUTPUT);
     digitalWrite(PIN_BL, HIGH);
 
+    /* 2026-12-04: plugged into a laptop the panel sometimes stayed black until
+     * a reset (its supply still ramping when the ESP initialised it?). The
+     * TE line tells whether the controller runs: no edges -> init again,
+     * up to 3 tries. */
+    s_te_sem = xSemaphoreCreateBinary();
+    pinMode(PIN_TE, INPUT);
+    attachInterrupt(digitalPinToInterrupt(PIN_TE), te_isr, RISING);
+  for (int attempt = 0; ; attempt++) {
+    if (attempt) delay(300);
     if (!lcd.init()) {
         TFT_OUT.println("TFT: init FAILED (wiring? power? JP jumper?)");
+        if (attempt < 2) continue;
         s_ok = false;
         return;
     }
@@ -438,20 +448,17 @@ void tft_init(void)
     raw_cmd(0x35); raw_dat(0x00);
     lcd.endWrite();
 
-    s_te_sem = xSemaphoreCreateBinary();
-    pinMode(PIN_TE, INPUT);
-    attachInterrupt(digitalPinToInterrupt(PIN_TE), te_isr, RISING);
-
     /* Is TE alive? ~60-110 edges must arrive within 200 ms. */
-    {
-        uint32_t n = 0, t0 = millis();
-        while (millis() - t0 < 200) {
-            if (xSemaphoreTake(s_te_sem, pdMS_TO_TICKS(20)) == pdTRUE) n++;
-        }
-        TFT_OUT.printf("TFT: TE (panel 22 -> GPIO%d): %lu edges / 200 ms -> %s\n",
-                       PIN_TE, (unsigned long)n,
-                       n > 5 ? "ALIVE, using it" : "NOT ARRIVING - check the wire");
+    uint32_t n = 0, t0 = millis();
+    xSemaphoreTake(s_te_sem, 0);
+    while (millis() - t0 < 200) {
+        if (xSemaphoreTake(s_te_sem, pdMS_TO_TICKS(20)) == pdTRUE) n++;
     }
+    TFT_OUT.printf("TFT: TE (panel 22 -> GPIO%d): %lu edges / 200 ms -> %s\n",
+                   PIN_TE, (unsigned long)n,
+                   n > 5 ? "ALIVE, using it" : attempt < 2 ? "silent - init again" : "NOT ARRIVING - check the wire");
+    if (n > 5 || attempt >= 2) break;
+  }
 
     xTaskCreatePinnedToCore(tft_task, "tft", 5120, NULL, 1, &s_task, 0);
     TFT_OUT.printf("TFT: ILI9341 alive (SPI2, 40 MHz, %dx%d, header %d px, "

@@ -91,6 +91,8 @@ void menu_host_rx_mode(int mode, int thr, bool boot); /* radio mode; boot = defe
 void menu_host_nfm_status(char *b, int n);          /* "idle", "TX 1:23", ... */
 void menu_host_fg23_state(char *b, int n);          /* radio_sm state name */
 bool menu_host_busy(void);                          /* NFM TX running: the menu does not idle-close */
+bool menu_host_nfm_live(void);                      /* a local NFM TX is on (or being keyed) */
+void menu_host_nfm_restart(const char *nfmplay, uint32_t delay_ms);  /* re-key with these settings */
 
 #ifdef __cplusplus
 }

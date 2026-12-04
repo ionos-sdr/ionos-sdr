@@ -131,16 +131,32 @@ static void apply_rx(void) { menu_host_rx_mode((int)s_set.rx_mode, (int)s_set.ad
 static const int16_t CTCSS_DHZ[39] = { 0, 670, 719, 744, 770, 797, 825, 854, 885, 915, 948, 974, 1000, 1035,
   1072, 1109, 1148, 1188, 1230, 1273, 1318, 1365, 1413, 1462, 1514, 1567, 1622, 1679, 1738, 1799, 1862,
   1928, 2035, 2107, 2181, 2257, 2336, 2418, 2503 };
-static const char *const OPT_CTCSS[39] = { "off", "67.0", "71.9", "74.4", "77.0", "79.7", "82.5", "85.4",
-  "88.5", "91.5", "94.8", "97.4", "100.0", "103.5", "107.2", "110.9", "114.8", "118.8", "123.0", "127.3",
-  "131.8", "136.5", "141.3", "146.2", "151.4", "156.7", "162.2", "167.9", "173.8", "179.9", "186.2",
-  "192.8", "203.5", "210.7", "218.1", "225.7", "233.6", "241.8", "250.3" };
+/* PMR radios know only the code (1..38), a Baofeng the tone in Hz: show both */
+static const char *const OPT_CTCSS[39] = {
+  "off", "1  67.0", "2  71.9", "3  74.4", "4  77.0", "5  79.7", "6  82.5", "7  85.4", "8  88.5", "9  91.5",
+  "10  94.8", "11  97.4", "12  100.0", "13  103.5", "14  107.2", "15  110.9", "16  114.8", "17  118.8",
+  "18  123.0", "19  127.3", "20  131.8", "21  136.5", "22  141.3", "23  146.2", "24  151.4", "25  156.7",
+  "26  162.2", "27  167.9", "28  173.8", "29  179.9", "30  186.2", "31  192.8", "32  203.5", "33  210.7",
+  "34  218.1", "35  225.7", "36  233.6", "37  241.8", "38  250.3" };
+static void nfm_cmd(char *b, int n)
+{
+  snprintf(b, n, "NFMPLAY %ld %ld %ld %d %ld", (long)s_set.nfm_file, (long)s_set.nfm_ch,
+           (long)s_set.nfm_pwr, (int)CTCSS_DHZ[s_set.nfm_ctcss], (long)s_set.nfm_rep);
+}
+/* Start TX: while one runs it restarts with the current settings */
 static void act_nfm_start(void)
 {
-  char b[64];
-  snprintf(b, sizeof b, "NFMPLAY %ld %ld %ld %d %ld", (long)s_set.nfm_file, (long)s_set.nfm_ch,
-           (long)s_set.nfm_pwr, (int)CTCSS_DHZ[s_set.nfm_ctcss], (long)s_set.nfm_rep);
-  menu_host_console(b);
+  char b[64]; nfm_cmd(b, sizeof b);
+  if (menu_host_nfm_live()) menu_host_nfm_restart(b, 0);
+  else menu_host_console(b);
+}
+/* file / channel / trim / power / CTCSS / repeat changed during a TX: re-key
+ * with them, 1.5 s after the last change (< > stepping sends one restart) */
+static void apply_nfm_live(void)
+{
+  if (!menu_host_nfm_live()) return;
+  char b[64]; nfm_cmd(b, sizeof b);
+  menu_host_nfm_restart(b, 1500);
 }
 static void act_nfm_stop(void) { menu_host_console("NFMSTOP"); }
 void menu_set_nfm_trim(int32_t hz)
@@ -253,15 +269,15 @@ static const mi_t M_RADIO[] = {
   { "FG23",      MI_VALUE, NULL, 0, g_fg23 },
 };
 static const mi_t M_NFM[] = {
-  { "File #",    MI_INT,   NULL, 0, NULL, NULL, &s_set.nfm_file,  NULL, 0, 1, NFM_MAX_FILES, 1, 4 },
+  { "File #",    MI_INT,   NULL, 0, NULL, apply_nfm_live, &s_set.nfm_file,  NULL, 0, 1, NFM_MAX_FILES, 1, 4 },
   { "Name",      MI_VALUE, NULL, 0, g_nfm_name },
   { "Length",    MI_VALUE, NULL, 0, g_nfm_len },
-  { "PMR ch",    MI_INT,   NULL, 0, NULL, NULL, &s_set.nfm_ch,    NULL, 0, 1, 16, 1, 4 },
+  { "PMR ch",    MI_INT,   NULL, 0, NULL, apply_nfm_live, &s_set.nfm_ch,    NULL, 0, 1, 16, 1, 4 },
   { "MHz",       MI_VALUE, NULL, 0, g_nfm_freq },
-  { "Trim Hz",   MI_INT,   NULL, 0, NULL, NULL, &s_set.nfm_trim,  NULL, 0, -20000, 20000, 10, 500 },
-  { "Power dBm", MI_INT,   NULL, 0, NULL, NULL, &s_set.nfm_pwr,   NULL, 0, -15, 20, 1, 5 },
-  { "CTCSS Hz",  MI_ENUM,  NULL, 0, NULL, NULL, &s_set.nfm_ctcss, OPT_CTCSS, 39 },
-  { "Repeat",    MI_BOOL,  NULL, 0, NULL, NULL, &s_set.nfm_rep },
+  { "Trim Hz",   MI_INT,   NULL, 0, NULL, apply_nfm_live, &s_set.nfm_trim,  NULL, 0, -20000, 20000, 10, 500 },
+  { "Power dBm", MI_INT,   NULL, 0, NULL, apply_nfm_live, &s_set.nfm_pwr,   NULL, 0, -15, 20, 1, 5 },
+  { "CTCSS",     MI_ENUM,  NULL, 0, NULL, apply_nfm_live, &s_set.nfm_ctcss, OPT_CTCSS, 39 },
+  { "Repeat",    MI_BOOL,  NULL, 0, NULL, apply_nfm_live, &s_set.nfm_rep },
   { "Start TX",  MI_ACTION, NULL, 0, NULL, act_nfm_start },
   { "Stop TX",   MI_ACTION, NULL, 0, NULL, act_nfm_stop },
   { "Status",    MI_VALUE, NULL, 0, g_nfm_st },

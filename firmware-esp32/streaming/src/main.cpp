@@ -1784,6 +1784,9 @@ extern "C" void menu_host_rx_mode(int mode, int thr, bool boot)
 }
 
 static bool dry_on = false;              /* NFMDRY running (below) */
+static bool     nfm_rs_on = false;       /* a live re-key is queued (menu_host_nfm_restart) */
+static uint32_t nfm_rs_ms = 0;
+static char     nfm_rs_cmd[64];
 static bool nfm_pending_go(void)
 {
   for (int i = rm_i; i < rm_n; i++) if (!strcmp(rm_q[i].line, "NFMGO")) return true;
@@ -1861,6 +1864,7 @@ static void nfm_dry_tick(uint32_t now)
 
 static void nfm_cmd_stop(void)
 {
+  nfm_rs_on = false;                                                  /* Stop wins over a queued re-key */
   if (dry_on) { nfm_play_stop(); DIAG.println("NFMDRY: stop"); return; }
   if (fm_src == 1) { fm_stop_req = true; DIAG.println("NFM: stop requested"); return; }
   if (nfm_pending_go()) { rm_reset(); nfm_play_stop(); rm_after_tx(); DIAG.println("NFM: start cancelled"); return; }
@@ -1880,14 +1884,39 @@ extern "C" void menu_host_nfm_status(char *b, int n)
     if (fm_state == 3) snprintf(b, n, "TX %lu:%02lu", (unsigned long)(fm_bytes / NFM_BYTES_PER_S / 60u),
                                 (unsigned long)(fm_bytes / NFM_BYTES_PER_S % 60u));
     else snprintf(b, n, fm_state == 4 ? "ending" : "keying");
-  } else if (nfm_pending_go()) snprintf(b, n, "prepare");
+  } else if (nfm_rs_on) snprintf(b, n, "restart");
+  else if (nfm_pending_go()) snprintf(b, n, "prepare");
   else if (fm_state != 0) snprintf(b, n, "PC TX");
   else if (fm_noN) snprintf(b, n, "FG23 noNBFM");
   else if (nfm_play_err()[0]) snprintf(b, n, "ERR %s", nfm_play_err());
   else snprintf(b, n, "idle");
 }
 
-extern "C" bool menu_host_busy(void) { return fm_src == 1 || nfm_pending_go() || dry_on; }
+extern "C" bool menu_host_busy(void) { return fm_src == 1 || nfm_pending_go() || dry_on || nfm_rs_on; }
+
+/* Live re-keying (2026-12-04): a changed file / channel / trim / power /
+ * CTCSS / repeat, or Start TX pressed while a TX runs, restarts it with the
+ * new settings: the running TX is stopped (the FG23 needs its 1 s of silence
+ * to leave 'N2'), and once the link is free and the decoder idle the new
+ * NFMPLAY goes out. The audio link cannot carry commands, so this is the
+ * only way to change F/Np/Nc on the fly. */
+extern "C" bool menu_host_nfm_live(void) { return fm_src == 1 || nfm_pending_go() || nfm_rs_on; }
+extern "C" void menu_host_nfm_restart(const char *cmd, uint32_t delay_ms)
+{
+  snprintf(nfm_rs_cmd, sizeof nfm_rs_cmd, "%s", cmd);
+  nfm_rs_on = true; nfm_rs_ms = millis() + delay_ms;
+  DIAG.printf("NFM: restart queued (%s) in %lu ms\n", cmd, (unsigned long)delay_ms);
+}
+static void nfm_restart_tick(uint32_t now)
+{
+  if (!nfm_rs_on || (int32_t)(now - nfm_rs_ms) < 0) return;
+  if (fm_src == 1) { if (!fm_stop_req && fm_state != 4) { fm_stop_req = true; DIAG.println("NFM: restart - stopping"); } return; }
+  if (nfm_pending_go()) { rm_reset(); nfm_play_stop(); return; }     /* still preparing: drop it */
+  if (fm_state != 0 || s_fm_active || nfm_play_state() == NFMP_RUN) return;   /* link / decoder not free yet */
+  nfm_rs_on = false;
+  DIAG.printf("NFM: restart -> %s\n", nfm_rs_cmd);
+  nfm_cmd_play(nfm_rs_cmd + 7);                                     /* past "NFMPLAY" */
+}
 
 extern "C" void menu_host_fg23_state(char *b, int n)
 {
@@ -3755,6 +3784,7 @@ void loop()
   fm_tick(now);
   nfm_play_tick(now);
   nfm_dry_tick(now);
+  nfm_restart_tick(now);
   rm_tick(now);
   fg23_stall_tick(now);
   usbhost_tick(now);
