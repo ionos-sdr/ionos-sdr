@@ -9,6 +9,7 @@
 #include "menu.h"
 
 #include <Arduino.h>
+#include <WebServer.h>
 #include <esp_heap_caps.h>
 #include <math.h>
 #include <string.h>
@@ -28,16 +29,18 @@
 #define CLOSE_MS     300        /* below it this long closes */
 #define TAIL_MS      380        /* cut from the end: the close delay + the squelch tail */
 #define MIN_REC_MS   600        /* shorter = a kerchunk, no reply */
-#define REPLY_MS     600        /* after the close */
 #define REARM_MS     1500       /* after our TX: the FG23 resumes its stream */
+#define TONE_WAIT_MS 1600       /* RX CTCSS set: no tone in this long -> ignored */
+#define PMR_BASE_HZ  446006250u
 
 typedef enum { P_OFF = 0, P_TUNE, P_LISTEN, P_REC, P_WAIT, P_TX, P_REARM } pstate_t;
 
 static volatile bool s_on = false;
 static pstate_t  s_st = P_OFF;
 static uint32_t  s_t = 0, s_last_id = 0;
-static bool      s_dbg = false, s_id_ever = false;
+static bool      s_dbg = false, s_id_ever = false, s_mute = false, s_ign = false;
 static char      s_call[16] = "HA7DCD";
+static char      s_last[40] = "";                          /* last event, for the web page */
 
 /* RX DSP */
 static float     s_h[CH_TAPS];
@@ -52,6 +55,29 @@ static bool      s_floor_ok = false;
 static int       s_above = 0;
 static uint32_t  s_below_ms = 0, s_open_ms = 0;
 
+/* CTCSS detector: 25 kHz Hz-stream -> MA25 -> sum of 25 -> 1 kHz -> Goertzel x3 */
+static float     s_ma[25], s_ma_sum = 0.0f, s_dec_acc = 0.0f;
+static int       s_ma_i = 0, s_dec_n = 0, s_g_n = 0;
+static float     s_g1[3], s_g2[3], s_gc[3];
+static int       s_g_dhz = 0;                              /* tone the coefficients are for */
+static bool      s_tone_seen = false;
+static float     s_tone_a = 0.0f;                          /* last block: Hz deviation at the tone */
+
+static const menu_settings_t *M(void) { return menu_settings(); }
+
+uint32_t parrot_hz(bool tx)
+{
+  const menu_settings_t *m = M();
+  uint32_t f = (m->par_band == 0) ? PMR_BASE_HZ + (uint32_t)(m->par_ch - 1) * 12500u : (uint32_t)m->par_txhz;
+  if (!tx && m->par_split) f = (uint32_t)m->par_rxhz;
+  return f;
+}
+/* the board trim is Hz at 446 MHz: a crystal error, scaled to the frequency */
+static uint32_t trimmed(uint32_t f)
+{
+  return (uint32_t)((int64_t)f + (int64_t)M()->nfm_trim * (int64_t)f / (int64_t)PMR_BASE_HZ);
+}
+
 static void ch_design(void)
 {
   const float fc = 7000.0f / FS_IN;                       /* cycles/sample */
@@ -65,6 +91,82 @@ static void ch_design(void)
   for (int n = 0; n < CH_TAPS; n++) s_h[n] /= sum;
 }
 
+/* ---------------- CTCSS ---------------- */
+static void tone_reset(void)
+{
+  memset(s_ma, 0, sizeof s_ma); s_ma_sum = 0.0f; s_ma_i = 0; s_dec_acc = 0.0f; s_dec_n = 0;
+  s_g_n = 0; memset(s_g1, 0, sizeof s_g1); memset(s_g2, 0, sizeof s_g2);
+  s_tone_seen = false; s_tone_a = 0.0f;
+  int dhz = menu_ctcss_dhz((int)M()->par_crx);
+  s_g_dhz = dhz;
+  if (dhz) {
+    const float f[3] = { dhz / 10.0f, dhz / 10.0f - 6.0f, dhz / 10.0f + 6.0f };
+    for (int k = 0; k < 3; k++) s_gc[k] = 2.0f * cosf(2.0f * (float)M_PI * f[k] / 1000.0f);
+  }
+}
+/* one 25 kHz discriminator sample (Hz) */
+static inline void tone_feed(float hz)
+{
+  s_ma_sum += hz - s_ma[s_ma_i]; s_ma[s_ma_i] = hz; if (++s_ma_i == 25) s_ma_i = 0;
+  s_dec_acc += s_ma_sum;
+  if (++s_dec_n < 25) return;
+  float x = s_dec_acc * (1.0f / 625.0f);                  /* sinc^2 /25 -> 1 kHz, gain 1 */
+  s_dec_acc = 0.0f; s_dec_n = 0;
+  for (int k = 0; k < 3; k++) { float s0 = x + s_gc[k] * s_g1[k] - s_g2[k]; s_g2[k] = s_g1[k]; s_g1[k] = s0; }
+  if (++s_g_n < 500) return;
+  float a[3];
+  for (int k = 0; k < 3; k++) {
+    float p = s_g1[k] * s_g1[k] + s_g2[k] * s_g2[k] - s_gc[k] * s_g1[k] * s_g2[k];
+    a[k] = 2.0f * sqrtf(p > 0.0f ? p : 0.0f) / 500.0f;   /* peak Hz */
+  }
+  s_tone_a = a[0];
+  if (a[0] > 90.0f && a[0] > 2.5f * fmaxf(a[1], a[2])) s_tone_seen = true;
+  if (s_dbg) PAR_OUT.printf("PARROT: CTCSS %.1f Hz: %.0f Hz dev (side %.0f/%.0f)%s\n", s_g_dhz / 10.0,
+                            (double)a[0], (double)a[1], (double)a[2], s_tone_seen ? " OK" : "");
+  s_g_n = 0; memset(s_g1, 0, sizeof s_g1); memset(s_g2, 0, sizeof s_g2);
+}
+
+/* ---------------- DTMF (on the 8 kHz recording) ---------------- */
+static int dtmf_decode(const int16_t *x, int32_t n, char *out, int maxo)
+{
+  static const float F[8] = { 697, 770, 852, 941, 1209, 1336, 1477, 1633 };
+  static const char KEYS[4][5] = { "123A", "456B", "789C", "*0#D" };
+  const int N = 205;
+  float c[8];
+  for (int k = 0; k < 8; k++) c[k] = 2.0f * cosf(2.0f * (float)M_PI * F[k] / 8000.0f);
+  int no = 0, prev = -1, last = -1;
+  for (int32_t b = 0; b + N <= n; b += N) {
+    float s1[8] = {0}, s2[8] = {0}, e = 0.0f;
+    for (int i = 0; i < N; i++) {
+      float v = x[b + i];
+      e += v * v;
+      for (int k = 0; k < 8; k++) { float s0 = v + c[k] * s1[k] - s2[k]; s2[k] = s1[k]; s1[k] = s0; }
+    }
+    int d = -1;
+    if (e / N > 150.0f * 150.0f / 2.0f) {                 /* > ~0.05 of full deviation */
+      float r[8];
+      for (int k = 0; k < 8; k++) r[k] = (s1[k] * s1[k] + s2[k] * s2[k] - c[k] * s1[k] * s2[k]) / (e * N / 2.0f);
+      int ri = 0, ci = 4;
+      for (int k = 1; k < 4; k++) if (r[k] > r[ri]) ri = k;
+      for (int k = 5; k < 8; k++) if (r[k] > r[ci]) ci = k;
+      float r2 = 0.0f, c2 = 0.0f;
+      for (int k = 0; k < 4; k++) if (k != ri && r[k] > r2) r2 = r[k];
+      for (int k = 4; k < 8; k++) if (k != ci && r[k] > c2) c2 = r[k];
+      /* a pure tone scores ~1 (0.6 off-bin); a digit's two tones ~0.5 each, twist allowed */
+      if (r[ri] > 0.12f && r[ci] > 0.12f && r[ri] + r[ci] > 0.35f && r[ri] > 3.0f * r2 && r[ci] > 3.0f * c2)
+        d = KEYS[ri][ci - 4];
+    }
+    if (d >= 0 && d == prev && d != last && no + 1 < maxo) { out[no++] = (char)d; last = d; }
+    if (d < 0) last = -1;
+    prev = d;
+  }
+  out[no] = 0;
+  return no;
+}
+
+/* ---------------- setup ---------------- */
+static void web_reg(void *srv);
+
 void parrot_init(void)
 {
   ch_design();
@@ -72,6 +174,7 @@ void parrot_init(void)
   if (nvs_open("parrot", NVS_READONLY, &h) == ESP_OK) {
     size_t n = sizeof s_call; nvs_get_str(h, "call", s_call, &n); nvs_close(h);
   }
+  nfm_web_hook(web_reg);
 }
 
 void parrot_set_call(const char *c)
@@ -88,19 +191,36 @@ const char *parrot_call(void) { return s_call; }
 void parrot_debug(bool on) { s_dbg = on; }
 bool parrot_on(void) { return s_on; }
 
-static bool rx_reset(void)
+static int32_t rec_max(void)
 {
-  if (!s_rec) s_rec = (int16_t *)heap_caps_malloc(sizeof(int16_t) * REC_MAX, MALLOC_CAP_SPIRAM);
-  /* calloc: the fs_in test below must not free() garbage pointers of a fresh block */
+  int32_t s = M()->par_tot; if (s < 5) s = 5; if (s > REC_MAX_S) s = REC_MAX_S;
+  return 8000 * s;
+}
+
+static bool dsp_restart(void)
+{
+  /* calloc: the fs_in test must not free() garbage pointers of a fresh block */
   if (!s_dsp) s_dsp = (nfm_dsp_t *)heap_caps_calloc(1, sizeof *s_dsp, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!s_rec || !s_dsp) return false;
+  if (!s_dsp) return false;
   if (s_dsp->fs_in) nfm_dsp_free(s_dsp);
   memset(s_dsp, 0, sizeof *s_dsp);
   /* the received deviation 1:1: input = Hz / 5000 full scale, +6.02 dB -> 8191 = 2500 Hz */
-  if (nfm_dsp_init2(s_dsp, FS_D, 6.0206f, 0)) return false;
+  return nfm_dsp_init2(s_dsp, FS_D, 6.0206f, 0) == 0;
+}
+
+static bool rx_reset(void)
+{
+  if (!s_rec) s_rec = (int16_t *)heap_caps_malloc(sizeof(int16_t) * REC_MAX, MALLOC_CAP_SPIRAM);
+  if (!s_rec || !dsp_restart()) return false;
   memset(s_xi, 0, sizeof s_xi); memset(s_xq, 0, sizeof s_xq); s_xp = 0; s_ph = 0;
   s_above = 0;
   return true;
+}
+
+static void tune_rx(uint32_t now)
+{
+  s_st = P_TUNE; s_t = now; s_floor_ok = false; s_above = 0; s_ign = false;
+  parrot_host_tune(trimmed(parrot_hz(false)));
 }
 
 void parrot_enable(bool on)
@@ -108,23 +228,35 @@ void parrot_enable(bool on)
   if (on == s_on) return;
   if (on) {
     if (!rx_reset()) { PAR_OUT.println("PARROT: no memory"); return; }
-    s_floor_ok = false; s_rec_n = 0;
-    s_on = true; s_st = P_TUNE; s_t = millis();
-    parrot_host_tune();
-    PAR_OUT.printf("PARROT: on, call %s - listening on the NFM TX channel\n", s_call);
+    s_rec_n = 0; s_mute = false;
+    s_on = true;
+    tune_rx(millis());
+    PAR_OUT.printf("PARROT: on, call %s, RX %.4f TX %.4f MHz, %ld dBm\n", s_call,
+                   parrot_hz(false) / 1e6, parrot_hz(true) / 1e6, (long)M()->par_pwr);
   } else {
     s_on = false; s_st = P_OFF;
     PAR_OUT.println("PARROT: off");
   }
 }
 
-/* one I/Q block: channel filter, /2, discriminator, squelch, recording */
+void parrot_retune(void)
+{
+  if (!s_on) return;
+  if (s_st == P_LISTEN || s_st == P_TUNE || s_st == P_REARM) {
+    tune_rx(millis());
+    PAR_OUT.printf("PARROT: retune RX %.4f MHz\n", parrot_hz(false) / 1e6);
+  }
+  /* REC / WAIT / TX: the next REARM tunes to the new RX frequency */
+}
+
+/* one I/Q block: channel filter, /2, discriminator, squelch, CTCSS, recording */
 void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
 {
   if (!s_on || sps != FS_IN || (s_st != P_LISTEN && s_st != P_REC)) return;
   static int16_t aud[160], out[200];
   int na = 0;
   float pacc = 0.0f; int pn = 0;
+  const bool rec = (s_st == P_REC), tone = rec && s_g_dhz;
   for (int k = 0; k < nsamp; k++) {
     s_xi[s_xp] = s_xi[s_xp + CH_TAPS] = iq[2 * k];
     s_xq[s_xp] = s_xq[s_xp + CH_TAPS] = iq[2 * k + 1];
@@ -137,6 +269,7 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
     float re = i * s_pi + q * s_pq, im = q * s_pi - i * s_pq;
     s_pi = i; s_pq = q;
     float hz = atan2f(im, re) * (FS_D / (2.0f * (float)M_PI));
+    if (tone) tone_feed(hz);
     float v = hz * (32768.0f / 5000.0f);
     if (v > 32767.0f) v = 32767.0f; else if (v < -32767.0f) v = -32767.0f;
     if (na < (int)(sizeof aud / sizeof aud[0])) aud[na++] = (int16_t)v;
@@ -144,85 +277,147 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
   if (!pn) return;
   s_pdb = 10.0f * log10f(pacc / pn + 1e-3f);
   if (!s_floor_ok) { s_floor = s_pdb; s_floor_ok = true; }
-  const menu_settings_t *m = menu_settings();
+  const menu_settings_t *m = M();
   float thr = s_floor + (float)m->par_sq;
   uint32_t now = millis();
 
   if (s_st == P_LISTEN) {
+    if (s_ign) { if (s_pdb < thr - 3.0f) s_ign = false; return; }   /* ignored carrier still on */
     /* noise floor: follows a drop at once, creeps up ~2 dB/s (a long carrier
      * would pull it up - it is frozen while recording) */
     if (s_pdb < s_floor) s_floor += 0.3f * (s_pdb - s_floor); else s_floor += 0.01f;
     if (s_pdb > thr) {
       if (++s_above >= OPEN_BLK) {
         s_st = P_REC; s_rec_n = 0; s_open_ms = now; s_below_ms = 0;
-        if (s_dsp->fs_in) nfm_dsp_free(s_dsp);
-        memset(s_dsp, 0, sizeof *s_dsp); nfm_dsp_init2(s_dsp, FS_D, 6.0206f, 0);
+        dsp_restart(); tone_reset();
         PAR_OUT.printf("PARROT: open  %.1f dB (floor %.1f, +%ld)\n", (double)s_pdb, (double)s_floor, (long)m->par_sq);
       }
     } else s_above = 0;
     return;
   }
   /* P_REC */
+  if (s_g_dhz && !s_tone_seen && now - s_open_ms >= TONE_WAIT_MS) {
+    PAR_OUT.printf("PARROT: no CTCSS %.1f Hz (%.0f Hz dev), ignored\n", s_g_dhz / 10.0, (double)s_tone_a);
+    snprintf(s_last, sizeof s_last, "no CTCSS, ignored");
+    s_st = P_LISTEN; s_ign = true; s_above = 0;
+    return;
+  }
   int k = nfm_dsp_run(s_dsp, aud, na, out, (int)(sizeof out / sizeof out[0]));
-  int32_t room = REC_MAX - s_rec_n;
+  int32_t lim = rec_max(), room = lim - s_rec_n;
   if (k > room) k = room;
   if (k > 0) { memcpy(s_rec + s_rec_n, out, sizeof(int16_t) * k); s_rec_n += k; }
   if (s_pdb < thr - 3.0f) { if (!s_below_ms) s_below_ms = now; }
   else s_below_ms = 0;
-  if ((s_below_ms && now - s_below_ms >= CLOSE_MS) || s_rec_n >= REC_MAX) {
-    int32_t n = s_rec_n - TAIL_MS * 8;
-    s_rec_n = n > 0 ? n : 0;
-    PAR_OUT.printf("PARROT: close, %.1f s recorded%s\n", s_rec_n / 8000.0, s_rec_n >= REC_MAX - TAIL_MS * 8 ? " (60 s limit)" : "");
+  bool full = s_rec_n >= lim;
+  if ((s_below_ms && now - s_below_ms >= CLOSE_MS) || full) {
+    if (!full) { int32_t n = s_rec_n - TAIL_MS * 8; s_rec_n = n > 0 ? n : 0; }
+    PAR_OUT.printf("PARROT: close, %.1f s recorded%s\n", s_rec_n / 8000.0, full ? " (time-out)" : "");
     s_st = P_WAIT; s_t = now; s_above = 0;
+    if (full) s_ign = true;                              /* time-out: wait for the carrier to drop */
   }
 }
 
 static bool id_due(uint32_t now)
 {
-  const menu_settings_t *m = menu_settings();
+  const menu_settings_t *m = M();
   if (m->par_id == 0) return false;
   if (m->par_idmin == 0 || !s_id_ever) return true;
   return now - s_last_id >= (uint32_t)m->par_idmin * 60000u;
 }
 
+static void add_id(uint32_t now)
+{
+  const menu_settings_t *m = M();
+  if (m->par_id & 1) nfm_seq_morse(s_call, m->par_wpm, 800);
+  if ((m->par_id & 2) && nfm_file_name((int)m->par_idfile - 1)) { if (m->par_id & 1) nfm_seq_silence(300); nfm_seq_file((int)m->par_idfile - 1); }
+  s_last_id = now; s_id_ever = true;
+}
+
+static bool key_tx(void)
+{
+  const menu_settings_t *m = M();
+  return nfm_seq_start(false) && parrot_host_key(trimmed(parrot_hz(true)), m->par_pwr, menu_ctcss_dhz((int)m->par_ctx));
+}
+
+/* DTMF command in the recording? Builds the answer into the sequence.
+ * returns false: not a command (replay the recording) */
+static bool dtmf_command(uint32_t now)
+{
+  menu_settings_t *m = menu_settings_rw();
+  if (m->par_pin <= 0) return false;
+  char d[40];
+  if (!dtmf_decode(s_rec, s_rec_n, d, sizeof d)) return false;
+  PAR_OUT.printf("PARROT: DTMF \"%s\"\n", d);
+  const char *p = strchr(d, '*');
+  if (!p) return false;                                   /* digits without '*': ordinary traffic */
+  char pin[8]; snprintf(pin, sizeof pin, "%04ld", (long)m->par_pin);
+  const char *c = p + 1;
+  char ans[24] = "ERR";
+  bool ok = !strncmp(c, pin, 4);
+  if (ok) {
+    c += 4;
+    switch (*c) {
+      case '0': s_mute = true;  snprintf(ans, sizeof ans, "MUTE"); break;
+      case '1': s_mute = false; snprintf(ans, sizeof ans, "ON"); break;
+      case '2':
+        if (c[1] >= '0' && c[1] <= '7') { m->par_pwr = -15 + 5 * (c[1] - '0'); if (m->par_pwr > 20) m->par_pwr = 20;
+          menu_save(); snprintf(ans, sizeof ans, "P%s%ld", m->par_pwr < 0 ? "M" : "", labs((long)m->par_pwr)); }
+        break;
+      case '3': snprintf(ans, sizeof ans, "ID"); break;
+      case '4': snprintf(ans, sizeof ans, "%s P%s%ld", s_mute ? "MUTE" : "ON", m->par_pwr < 0 ? "M" : "", labs((long)m->par_pwr)); break;
+      default: break;
+    }
+  }
+  PAR_OUT.printf("PARROT: command -> %s\n", ans);
+  snprintf(s_last, sizeof s_last, "DTMF -> %s", ans);
+  nfm_seq_clear();
+  nfm_seq_silence(200);
+  nfm_seq_morse(ans, m->par_wpm, 800);
+  if (!strcmp(ans, "ID")) { nfm_seq_silence(300); add_id(now); }
+  return true;
+}
+
 void parrot_tick(uint32_t now)
 {
   if (!s_on) return;
-  const menu_settings_t *m = menu_settings();
+  const menu_settings_t *m = M();
   static uint32_t dbg_ms = 0;
   if (s_dbg && now - dbg_ms >= 1000u) { dbg_ms = now; PAR_OUT.printf("PARROT: st %d  %.1f dB  floor %.1f\n", (int)s_st, (double)s_pdb, (double)s_floor); }
   switch (s_st) {
-  case P_TUNE: {                                 /* the I/Q stream at 50 ksps on the channel */
+  case P_TUNE: {                                 /* the I/Q stream at 50 ksps on the RX channel */
     /* tune again after 2 s: leaving an on-chip mode ends in RMIQ, whose APRS
      * page tunes to 144.800 */
     static bool again = false;
     if (now - s_t < 2000u) { again = false; break; }
-    if (!again) { again = true; parrot_host_tune(); break; }
+    if (!again) { again = true; parrot_host_tune(trimmed(parrot_hz(false))); break; }
     if (now - s_t >= 3500u) { s_st = P_LISTEN; s_floor_ok = false; s_above = 0; PAR_OUT.println("PARROT: listening"); }
     break; }
-  case P_WAIT:
-    if (now - s_t < REPLY_MS) break;
+  case P_WAIT: {
+    if (now - s_t < (uint32_t)m->par_dly) break;
     if (s_rec_n < MIN_REC_MS * 8) {
-      PAR_OUT.println("PARROT: too short, no reply"); s_st = P_LISTEN; break;
+      PAR_OUT.println("PARROT: too short, no reply"); snprintf(s_last, sizeof s_last, "too short"); s_st = P_LISTEN; break;
     }
     if (!parrot_host_tx_idle()) break;           /* someone else holds the transmitter */
-    nfm_seq_clear();
-    if (m->par_beep) { nfm_seq_tone(1000, 150, 3300); nfm_seq_silence(200); }
-    nfm_seq_pcm(s_rec, s_rec_n);
-    if (id_due(now)) {
-      nfm_seq_silence(400);
-      if (m->par_id & 1) { char t[24]; snprintf(t, sizeof t, "%s", s_call); nfm_seq_morse(t, 20, 800); }
-      if ((m->par_id & 2) && nfm_file_name((int)m->par_idfile - 1)) { if (m->par_id & 1) nfm_seq_silence(300); nfm_seq_file((int)m->par_idfile - 1); }
-      s_last_id = now; s_id_ever = true;
+    bool cmd = dtmf_command(now);
+    if (!cmd) {
+      if (s_mute) { PAR_OUT.println("PARROT: muted, no reply"); snprintf(s_last, sizeof s_last, "muted, %.1f s heard", s_rec_n / 8000.0); s_st = P_LISTEN; break; }
+      nfm_seq_clear();
+      if (m->par_beep) { nfm_seq_tone(1000, 150, 3300); nfm_seq_silence(200); }
+      nfm_seq_pcm(s_rec, s_rec_n);
+      if (id_due(now)) { nfm_seq_silence(400); add_id(now); }
+      snprintf(s_last, sizeof s_last, "reply %.1f s", s_rec_n / 8000.0);
     }
-    if (nfm_seq_start(false) && parrot_host_key()) { s_st = P_TX; s_t = now; PAR_OUT.printf("PARROT: reply %.1f s\n", s_rec_n / 8000.0); }
+    if (key_tx()) { s_st = P_TX; s_t = now; PAR_OUT.printf("PARROT: %s\n", cmd ? "command answer" : s_last); }
     else { nfm_play_stop(); PAR_OUT.printf("PARROT: TX failed (%s)\n", nfm_play_err()); s_st = P_LISTEN; }
-    break;
+    break; }
   case P_TX:
-    if (now - s_t > 3000u && parrot_host_tx_idle()) { s_st = P_REARM; s_t = now; }
+    if (now - s_t > 3000u && parrot_host_tx_idle()) {
+      s_st = P_REARM; s_t = now;
+      if (m->par_split) parrot_host_tune(trimmed(parrot_hz(false)));   /* cross-band: back to RX */
+    }
     break;
   case P_REARM:
-    if (now - s_t >= REARM_MS) { s_st = P_LISTEN; s_above = 0; PAR_OUT.println("PARROT: listening"); }
+    if (now - s_t >= REARM_MS) { s_st = P_LISTEN; s_above = 0; s_floor_ok = false; PAR_OUT.println("PARROT: listening"); }
     break;
   default: break;
   }
@@ -233,7 +428,7 @@ void parrot_status(char *b, int n)
   switch (s_st) {
   case P_OFF:    snprintf(b, n, "off"); break;
   case P_TUNE:   snprintf(b, n, "tuning"); break;
-  case P_LISTEN: snprintf(b, n, "listen"); break;
+  case P_LISTEN: snprintf(b, n, s_mute ? "mute" : "listen"); break;
   case P_REC:    snprintf(b, n, "rec %.1fs", s_rec_n / 8000.0); break;
   case P_WAIT:   snprintf(b, n, "reply.."); break;
   case P_TX:     snprintf(b, n, "TX"); break;
@@ -245,4 +440,115 @@ void parrot_level(char *b, int n)
 {
   if (!s_on || !s_floor_ok) { snprintf(b, n, "-"); return; }
   snprintf(b, n, "%+.0f/%+.0f", (double)s_pdb, (double)s_floor);
+}
+
+/* ---------------- web page http://<ip>:8081/parrot ---------------- */
+static WebServer *s_srv = NULL;
+
+static void w_int(String &h, const char *label, const char *name, long v, const char *note)
+{
+  char r[200];
+  snprintf(r, sizeof r, "<tr><td>%s</td><td><input name=%s value='%ld' size=8></td><td>%s</td></tr>", label, name, v, note);
+  h += r;
+}
+static void w_mhz(String &h, const char *label, const char *name, uint32_t hz, const char *note)
+{
+  char r[200];
+  snprintf(r, sizeof r, "<tr><td>%s</td><td><input name=%s value='%.5f' size=10></td><td>%s</td></tr>", label, name, hz / 1e6, note);
+  h += r;
+}
+static void w_sel(String &h, const char *label, const char *name, int v, int n, const char *(*opt)(int, char *, int))
+{
+  h += "<tr><td>"; h += label; h += "</td><td><select name="; h += name; h += ">";
+  for (int i = 0; i < n; i++) {
+    char o[24], r[64]; opt(i, o, sizeof o);
+    snprintf(r, sizeof r, "<option value=%d%s>%s</option>", i, i == v ? " selected" : "", o); h += r;
+  }
+  h += "</select></td><td></td></tr>";
+}
+static const char *o_band(int i, char *b, int n) { snprintf(b, n, "%s", i ? "free frequency" : "PMR446"); return b; }
+static const char *o_ctcss(int i, char *b, int n) { int d = menu_ctcss_dhz(i); if (!d) snprintf(b, n, "off"); else snprintf(b, n, "%d  %d.%d Hz", i, d / 10, d % 10); return b; }
+static const char *o_id(int i, char *b, int n) { static const char *const T[] = { "off", "Morse", "MP3", "Morse + MP3" }; snprintf(b, n, "%s", T[i & 3]); return b; }
+static const char *o_onoff(int i, char *b, int n) { snprintf(b, n, "%s", i ? "on" : "off"); return b; }
+
+static long argl(const char *n, long lo, long hi, long def)
+{
+  if (!s_srv->hasArg(n)) return def;
+  long v = atol(s_srv->arg(n).c_str());
+  return (v < lo || v > hi) ? def : v;
+}
+static int32_t arghz(const char *n, int32_t def)
+{
+  if (!s_srv->hasArg(n)) return def;
+  double f = atof(s_srv->arg(n).c_str());
+  if (f < 100.0 || f > 1000.0) return def;
+  return (int32_t)lround(f * 1e6);
+}
+
+static void web_parrot(void)
+{
+  menu_settings_t *m = menu_settings_rw();
+  char msg[48] = "";
+  if (s_srv->hasArg("save")) {
+    m->par_band  = argl("band", 0, 1, m->par_band);
+    m->par_ch    = argl("ch", 1, 16, m->par_ch);
+    m->par_txhz  = arghz("tx", m->par_txhz);
+    m->par_split = argl("split", 0, 1, m->par_split);
+    m->par_rxhz  = arghz("rx", m->par_rxhz);
+    m->par_pwr   = argl("pwr", -15, 20, m->par_pwr);
+    m->par_ctx   = argl("ctx", 0, 38, m->par_ctx);
+    m->par_crx   = argl("crx", 0, 38, m->par_crx);
+    m->par_sq    = argl("sq", 3, 40, m->par_sq);
+    m->par_tot   = argl("tot", 5, REC_MAX_S, m->par_tot);
+    m->par_dly   = argl("dly", 200, 5000, m->par_dly);
+    m->par_beep  = argl("beep", 0, 1, m->par_beep);
+    m->par_id    = argl("id", 0, 3, m->par_id);
+    m->par_idmin = argl("idmin", 0, 60, m->par_idmin);
+    m->par_idfile= argl("idfile", 1, NFM_MAX_FILES, m->par_idfile);
+    m->par_wpm   = argl("wpm", 5, 40, m->par_wpm);
+    m->par_pin   = argl("pin", 0, 9999, m->par_pin);
+    if (s_srv->hasArg("call")) parrot_set_call(s_srv->arg("call").c_str());
+    menu_save();
+    bool on = argl("on", 0, 1, s_on ? 1 : 0) != 0;
+    if (on != s_on) parrot_enable(on); else parrot_retune();
+    snprintf(msg, sizeof msg, "saved");
+  }
+  char st[24], lv[24]; parrot_status(st, sizeof st); parrot_level(lv, sizeof lv);
+  String h; h.reserve(6000);
+  h += F("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+         "<title>ionos parrot</title><style>body{font:15px system-ui;margin:16px;max-width:720px}"
+         "td{padding:3px 10px 3px 0;vertical-align:top}td:last-child{color:#666;font-size:13px}</style>"
+         "<h2>Parrot (store-and-forward repeater)</h2>");
+  char r[260];
+  snprintf(r, sizeof r, "<p><b>%s</b> &nbsp; status: %s, level %s dB, RX %.5f / TX %.5f MHz, last: %s</p>",
+           msg, s_on ? st : "off", lv, parrot_hz(false) / 1e6, parrot_hz(true) / 1e6, s_last[0] ? s_last : "-");
+  h += r;
+  h += "<form method=get action=/parrot><input type=hidden name=save value=1><table>";
+  w_sel(h, "Parrot", "on", s_on ? 1 : 0, 2, o_onoff);
+  snprintf(r, sizeof r, "<tr><td>Call</td><td><input name=call value='%s' size=10></td><td>Morse ID text</td></tr>", s_call); h += r;
+  w_sel(h, "Band", "band", (int)m->par_band, 2, o_band);
+  w_int(h, "PMR ch", "ch", m->par_ch, "1..16 (band PMR446)");
+  w_mhz(h, "TX MHz", "tx", (uint32_t)m->par_txhz, "band free");
+  w_sel(h, "Split RX", "split", (int)m->par_split, 2, o_onoff);
+  w_mhz(h, "RX MHz", "rx", (uint32_t)m->par_rxhz, "split on: cross-band / split RX");
+  w_int(h, "Power dBm", "pwr", m->par_pwr, "-15..20");
+  w_sel(h, "CTCSS TX", "ctx", (int)m->par_ctx, 39, o_ctcss);
+  w_sel(h, "CTCSS RX", "crx", (int)m->par_crx, 39, o_ctcss);
+  w_int(h, "Squelch dB", "sq", m->par_sq, "above the noise floor, 3..40");
+  w_int(h, "Max rec s", "tot", m->par_tot, "time-out 5..60");
+  w_int(h, "Delay ms", "dly", m->par_dly, "after the carrier drops, 200..5000");
+  w_sel(h, "Beep", "beep", (int)m->par_beep, 2, o_onoff);
+  w_sel(h, "ID", "id", (int)m->par_id, 4, o_id);
+  w_int(h, "ID every min", "idmin", m->par_idmin, "first reply, then at most every N min; 0 = every reply");
+  w_int(h, "ID file #", "idfile", m->par_idfile, "MP3 number on the files page");
+  w_int(h, "ID wpm", "wpm", m->par_wpm, "Morse speed");
+  w_int(h, "DTMF PIN", "pin", m->par_pin, "0 = off; *PIN0# mute, *PIN1# on, *PIN2d# power -15+5d, *PIN3# ID, *PIN4# status");
+  h += F("</table><p><input type=submit value=Save></p></form><p><a href=/>MP3 files</a></p>");
+  s_srv->send(200, "text/html", h);
+}
+
+static void web_reg(void *srv)
+{
+  s_srv = (WebServer *)srv;
+  s_srv->on("/parrot", HTTP_GET, web_parrot);
 }

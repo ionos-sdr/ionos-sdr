@@ -1820,24 +1820,21 @@ static uint32_t nfm_menu_hz(void)
   return (uint32_t)((int32_t)(446006250u + (uint32_t)(m->nfm_ch - 1) * 12500u) + m->nfm_trim);
 }
 
-extern "C" bool parrot_host_key(void)
+extern "C" bool parrot_host_key(uint32_t hz, long dbm, long ctcss_dhz)
 {
-  const menu_settings_t *m = menu_settings();
   if (fm_state != 0 || s_fm_active || nfm_pending_go() || dry_on) return false;
-  nfm_key(nfm_menu_hz(), m->nfm_pwr, menu_ctcss_dhz((int)m->nfm_ctcss), false);
+  nfm_key(hz, dbm, ctcss_dhz, false);
   return true;
 }
 extern "C" bool parrot_host_tx_idle(void)
 {
   return fm_state == 0 && !s_fm_active && !nfm_pending_go() && fm_src == 0 && !dry_on && !nfm_rs_on;
 }
-extern "C" void parrot_host_tune(void)
+extern "C" void parrot_host_tune(uint32_t hz)
 {
-  uint32_t hz = nfm_menu_hz();
-  char b[24];
   if (rm_mode != 0) { rm_req = 0; rm_req_ms = millis(); }           /* on-chip -> I/Q */
-  snprintf(b, sizeof b, "F%lu.%03lu", (unsigned long)(hz / 1000u), (unsigned long)(hz % 1000u));
-  cmdlink_send(b);
+  /* the normal tuning path (Hz resolution): the waterfall header follows */
+  if (rtl_pending_set(hz / 1000u)) rtl_pending_set_frac((uint16_t)(hz % 1000u));
   if (cur_decim != 8u) menu_host_set_decim(8);                       /* 50 ksps */
 }
 extern "C" void menu_host_parrot(int on) { parrot_enable(on != 0); }

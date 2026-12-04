@@ -54,6 +54,8 @@ nfmp_state_t nfm_play_state(void);                 /* DONE = file over, ring may
 uint32_t     nfm_play_avail(void);                 /* bytes ready */
 uint32_t     nfm_play_read(uint8_t *dst, uint32_t max);
 const char  *nfm_play_err(void);
+/* more pages on the :8081 server: called with the WebServer* once it starts */
+void         nfm_web_hook(void (*reg)(void *server));
 void         nfm_play_cpu(uint32_t *dec_us, uint32_t *dsp_us);   /* decoder task CPU time so far */
 /* serial upload over the console UART (main.cpp feeds the bytes while active) */
 bool         nfm_rx_begin(const char *args);       /* "<size> <name.mp3>" */

@@ -30,7 +30,9 @@ const int     MENU_DECIM_N = 5;
 /* ===================== settings + NVS ================================= */
 /* defaults: standalone, R=8, LoRa-APRS, dim LED; I/Q mode, ADS-B thr 10;
  * NFM TX: file 1, PMR ch 1, MINIMUM power (-15: the PA floor is ~-14 dBm), no CTCSS, once */
-#define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 0, 10, 1, 1, -15, 0, 0, 0, 10, 1, 1, 1, 10 }
+/* parrot: PMR ch 1 (free: 433.500), simplex, -15 dBm, no CTCSS, 60 s, 600 ms, 20 wpm, DTMF off */
+#define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 0, 10, 1, 1, -15, 0, 0, 0, 10, 1, 1, 1, 10, \
+                       0, 1, 433500000, 0, 433500000, -15, 0, 0, 60, 600, 20, 0 }
 static menu_settings_t s_set = SET_DEFAULTS;
 static bool     s_nvs_dirty = false;
 static uint32_t s_nvs_dirty_ms = 0;
@@ -62,6 +64,18 @@ static void nvs_load(void)
   nvs_get_i32(h, "pid",   &s_set.par_id);
   nvs_get_i32(h, "pif",   &s_set.par_idfile);
   nvs_get_i32(h, "pim",   &s_set.par_idmin);
+  nvs_get_i32(h, "pbd",   &s_set.par_band);
+  nvs_get_i32(h, "pch",   &s_set.par_ch);
+  nvs_get_i32(h, "ptx",   &s_set.par_txhz);
+  nvs_get_i32(h, "psp",   &s_set.par_split);
+  nvs_get_i32(h, "prx",   &s_set.par_rxhz);
+  nvs_get_i32(h, "ppw",   &s_set.par_pwr);
+  nvs_get_i32(h, "pct",   &s_set.par_ctx);
+  nvs_get_i32(h, "pcr",   &s_set.par_crx);
+  nvs_get_i32(h, "pto",   &s_set.par_tot);
+  nvs_get_i32(h, "pdl",   &s_set.par_dly);
+  nvs_get_i32(h, "pwm",   &s_set.par_wpm);
+  nvs_get_i32(h, "ppn",   &s_set.par_pin);
   nvs_close(h);
   if (s_set.nfm_trim < -20000 || s_set.nfm_trim > 20000) s_set.nfm_trim = 0;
   if (s_set.par_sq < 3 || s_set.par_sq > 40) s_set.par_sq = 10;
@@ -69,6 +83,18 @@ static void nvs_load(void)
   if (s_set.par_id < 0 || s_set.par_id > 3) s_set.par_id = 1;
   if (s_set.par_idfile < 1 || s_set.par_idfile > 16) s_set.par_idfile = 1;
   if (s_set.par_idmin < 0 || s_set.par_idmin > 60) s_set.par_idmin = 10;
+  s_set.par_band = s_set.par_band ? 1 : 0;
+  if (s_set.par_ch < 1 || s_set.par_ch > 16) s_set.par_ch = 1;
+  if (s_set.par_txhz < 100000000 || s_set.par_txhz > 1000000000) s_set.par_txhz = 433500000;
+  s_set.par_split = s_set.par_split ? 1 : 0;
+  if (s_set.par_rxhz < 100000000 || s_set.par_rxhz > 1000000000) s_set.par_rxhz = s_set.par_txhz;
+  if (s_set.par_pwr < -15 || s_set.par_pwr > 20) s_set.par_pwr = -15;
+  if (s_set.par_ctx < 0 || s_set.par_ctx > 38) s_set.par_ctx = 0;
+  if (s_set.par_crx < 0 || s_set.par_crx > 38) s_set.par_crx = 0;
+  if (s_set.par_tot < 5 || s_set.par_tot > 60) s_set.par_tot = 60;
+  if (s_set.par_dly < 200 || s_set.par_dly > 5000) s_set.par_dly = 600;
+  if (s_set.par_wpm < 5 || s_set.par_wpm > 40) s_set.par_wpm = 20;
+  if (s_set.par_pin < 0 || s_set.par_pin > 9999) s_set.par_pin = 0;
   if (s_set.rx_mode < 0 || s_set.rx_mode > 3) s_set.rx_mode = 0;
   if (s_set.adsb_thr < 4 || s_set.adsb_thr > 40) s_set.adsb_thr = 10;
   if (s_set.nfm_file < 1 || s_set.nfm_file > 16) s_set.nfm_file = 1;
@@ -106,6 +132,18 @@ static void nvs_save(void)
   nvs_set_i32(h, "pid",   s_set.par_id);
   nvs_set_i32(h, "pif",   s_set.par_idfile);
   nvs_set_i32(h, "pim",   s_set.par_idmin);
+  nvs_set_i32(h, "pbd",   s_set.par_band);
+  nvs_set_i32(h, "pch",   s_set.par_ch);
+  nvs_set_i32(h, "ptx",   s_set.par_txhz);
+  nvs_set_i32(h, "psp",   s_set.par_split);
+  nvs_set_i32(h, "prx",   s_set.par_rxhz);
+  nvs_set_i32(h, "ppw",   s_set.par_pwr);
+  nvs_set_i32(h, "pct",   s_set.par_ctx);
+  nvs_set_i32(h, "pcr",   s_set.par_crx);
+  nvs_set_i32(h, "pto",   s_set.par_tot);
+  nvs_set_i32(h, "pdl",   s_set.par_dly);
+  nvs_set_i32(h, "pwm",   s_set.par_wpm);
+  nvs_set_i32(h, "ppn",   s_set.par_pin);
   nvs_commit(h);
   nvs_close(h);
   MENU_OUT.println("MENU: settings saved");
@@ -180,7 +218,17 @@ int menu_ctcss_dhz(int idx) { return (idx >= 0 && idx < 39) ? CTCSS_DHZ[idx] : 0
 /* ---- parrot (never stored on: off at every boot) ---- */
 static int32_t s_par_on = 0;
 static void apply_par_on(void) { menu_host_parrot((int)s_par_on); }
+static void apply_par_rf(void) { parrot_retune(); }
+static void apply_par_split(void)
+{
+  /* split switched on: RX starts from the TX frequency, edited from there */
+  if (s_set.par_split) s_set.par_rxhz = (int32_t)parrot_hz(true);
+  parrot_retune();
+}
+menu_settings_t *menu_settings_rw(void) { return &s_set; }
+void menu_save(void) { nvs_save(); s_nvs_dirty = false; }
 static const char *const OPT_PARID[] = { "off", "CW", "MP3", "CW+MP3" };
+static const char *const OPT_PARBAND[] = { "PMR446", "Free" };
 void menu_set_nfm_trim(int32_t hz)
 {
   if (hz < -20000 || hz > 20000) return;
@@ -239,6 +287,9 @@ static const char *g_nfm_web(char *b, int n) { snprintf(b, n, ":%d %luk", NFM_HT
 static const char *g_par_st(char *b, int n)  { parrot_status(b, n); return b; }
 static const char *g_par_lvl(char *b, int n) { parrot_level(b, n); return b; }
 static const char *g_par_call(char *b, int n){ snprintf(b, n, "%s", parrot_call()); return b; }
+static const char *g_par_tx(char *b, int n)  { uint32_t f = parrot_hz(true);  snprintf(b, n, "%lu.%04lu", (unsigned long)(f / 1000000u), (unsigned long)((f % 1000000u + 50u) / 100u)); return b; }
+static const char *g_par_rx(char *b, int n)  { uint32_t f = parrot_hz(false); snprintf(b, n, "%lu.%04lu", (unsigned long)(f / 1000000u), (unsigned long)((f % 1000000u + 50u) / 100u)); return b; }
+static const char *g_par_web(char *b, int n) { snprintf(b, n, ":%d/parrot", NFM_HTTP_PORT); return b; }
 
 /* ---- enum option tables ---- */
 static const char *const OPT_MODE[]  = { "STANDALONE", "USB" };
@@ -314,12 +365,27 @@ static const mi_t M_PARROT[] = {
   { "Enable",    MI_BOOL,  NULL, 0, NULL, apply_par_on, &s_par_on },
   { "Status",    MI_VALUE, NULL, 0, g_par_st },
   { "dB/floor",  MI_VALUE, NULL, 0, g_par_lvl },
+  { "Band",      MI_ENUM,  NULL, 0, NULL, apply_par_rf, &s_set.par_band, OPT_PARBAND, 2 },
+  { "PMR ch",    MI_INT,   NULL, 0, NULL, apply_par_rf, &s_set.par_ch,   NULL, 0, 1, 16, 1, 4 },
+  { "Free TX",   MI_INT,   NULL, 0, NULL, apply_par_rf, &s_set.par_txhz, NULL, 0, 100000000, 1000000000, 12500, 1000000 },
+  { "Split RX",  MI_BOOL,  NULL, 0, NULL, apply_par_split, &s_set.par_split },
+  { "RX freq",   MI_INT,   NULL, 0, NULL, apply_par_rf, &s_set.par_rxhz, NULL, 0, 100000000, 1000000000, 12500, 1000000 },
+  { "TX MHz",    MI_VALUE, NULL, 0, g_par_tx },
+  { "RX MHz",    MI_VALUE, NULL, 0, g_par_rx },
+  { "Power dBm", MI_INT,   NULL, 0, NULL, NULL, &s_set.par_pwr,    NULL, 0, -15, 20, 1, 5 },
+  { "CTCSS TX",  MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_ctx,    OPT_CTCSS, 39 },
+  { "CTCSS RX",  MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_crx,    OPT_CTCSS, 39 },
   { "Squelch dB",MI_INT,   NULL, 0, NULL, NULL, &s_set.par_sq,     NULL, 0, 3, 40, 1, 5 },
+  { "Max rec s", MI_INT,   NULL, 0, NULL, NULL, &s_set.par_tot,    NULL, 0, 5, 60, 1, 10 },
+  { "Delay ms",  MI_INT,   NULL, 0, NULL, NULL, &s_set.par_dly,    NULL, 0, 200, 5000, 100, 1000 },
   { "Beep",      MI_BOOL,  NULL, 0, NULL, NULL, &s_set.par_beep },
   { "ID",        MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_id,     OPT_PARID, 4 },
+  { "ID every m",MI_INT,   NULL, 0, NULL, NULL, &s_set.par_idmin,  NULL, 0, 0, 60, 1, 5 },
   { "ID file #", MI_INT,   NULL, 0, NULL, NULL, &s_set.par_idfile, NULL, 0, 1, NFM_MAX_FILES, 1, 4 },
-  { "ID min",    MI_INT,   NULL, 0, NULL, NULL, &s_set.par_idmin,  NULL, 0, 0, 60, 1, 5 },
+  { "ID wpm",    MI_INT,   NULL, 0, NULL, NULL, &s_set.par_wpm,    NULL, 0, 5, 40, 1, 5 },
   { "Call",      MI_VALUE, NULL, 0, g_par_call },
+  { "DTMF PIN",  MI_INT,   NULL, 0, NULL, NULL, &s_set.par_pin,    NULL, 0, 0, 9999, 1, 100 },
+  { "Web",       MI_VALUE, NULL, 0, g_par_web },
 };
 static const mi_t M_MAIN[] = {
   { "1 INFO",       MI_SUB, M_INFO,  (int)(sizeof M_INFO  / sizeof M_INFO[0])  },
@@ -366,7 +432,11 @@ static void draw_row(const level_t *L, int i)
     case MI_ENUM:   snprintf(v, sizeof v, "%s", it->opts[*it->val]); break;
     case MI_BOOL:   snprintf(v, sizeof v, "%s", *it->val ? "ON" : "OFF"); break;
     case MI_INT:
-      if (sel && s_editing) snprintf(v, sizeof v, "<%ld>", (long)*it->val);
+      if (it->min >= 100000000) {                      /* a frequency in Hz: MHz, 4 decimals */
+        uint32_t f = (uint32_t)*it->val;
+        char t[16]; snprintf(t, sizeof t, "%lu.%04lu", (unsigned long)(f / 1000000u), (unsigned long)((f % 1000000u + 50u) / 100u));
+        if (sel && s_editing) snprintf(v, sizeof v, "<%s>", t); else snprintf(v, sizeof v, "%s", t);
+      } else if (sel && s_editing) snprintf(v, sizeof v, "<%ld>", (long)*it->val);
       else                  snprintf(v, sizeof v, "%ld", (long)*it->val);
       break;
   }

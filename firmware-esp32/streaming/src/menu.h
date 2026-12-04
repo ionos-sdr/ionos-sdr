@@ -49,9 +49,23 @@ typedef struct {
   int32_t par_id;        /* parrot ID: 0 off, 1 Morse, 2 MP3, 3 both */
   int32_t par_idfile;    /* parrot ID MP3: NFM file number */
   int32_t par_idmin;     /* parrot ID at most every N minutes, 0 = with every reply */
+  int32_t par_band;      /* parrot TX: 0 PMR446 channel, 1 free frequency */
+  int32_t par_ch;        /* PMR446 channel 1..16 */
+  int32_t par_txhz;      /* free TX frequency, Hz */
+  int32_t par_split;     /* 1: RX on par_rxhz (split / cross-band) */
+  int32_t par_rxhz;      /* RX frequency, Hz (split) */
+  int32_t par_pwr;       /* parrot TX dBm -15..20 */
+  int32_t par_ctx;       /* CTCSS TX, table index (0 off) */
+  int32_t par_crx;       /* CTCSS RX tone squelch, table index (0 = carrier squelch) */
+  int32_t par_tot;       /* max recording, s (time-out) */
+  int32_t par_dly;       /* reply delay after the carrier drops, ms */
+  int32_t par_wpm;       /* Morse ID speed */
+  int32_t par_pin;       /* DTMF remote control PIN, 0 = off */
 } menu_settings_t;
 
 void menu_set_nfm_trim(int32_t hz);    /* console NFMTRIM: set + save */
+menu_settings_t *menu_settings_rw(void);  /* web page / DTMF: change, then menu_save() */
+void menu_save(void);
 
 extern const int32_t MENU_DECIM[];     /* 2,4,8,16,32 */
 extern const int     MENU_DECIM_N;

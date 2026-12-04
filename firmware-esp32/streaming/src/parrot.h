@@ -1,23 +1,34 @@
 /* SPDX-License-Identifier: MIT
  *
- * parrot.h - PMR446 "parrot": simplex store-and-forward repeater for lab tests
+ * parrot.h - "parrot": store-and-forward (simplex or cross-band) repeater for lab tests
  *   Copyright (c) 2026 Zoltan Doczi HA7DCD
  *
- * Listens on the NFM TX channel (menu 4: PMR ch + trim, power, CTCSS) with
- * the FG23 in I/Q mode (50 ksps). When a carrier opens the squelch the
- * demodulated audio is recorded (8 kHz, ready for the 'N2' link, up to
- * 60 s); when it drops, after 0.6 s: courtesy beep -> the recording ->
- * an ID (Morse and/or an MP3 from the NFM files) when due. Then it listens
- * again.
+ * Settings: menu 5 PARROT, the web page http://<ip>:8081/parrot, console.
+ *   RX: the FG23 in I/Q mode (50 ksps) on the RX frequency (= TX unless
+ *       "Split RX"); TX: PMR446 channel or a free frequency, own power and
+ *       CTCSS. The board's carrier trim (menu 4, Hz at 446 MHz) is scaled to
+ *       both frequencies (it is a reference-crystal error, ppm).
+ *   When a carrier opens the squelch (and the RX CTCSS, if set, is present)
+ *   the demodulated audio is recorded (8 kHz, up to "Max rec s"); when it
+ *   drops, after "Delay ms": courtesy beep -> the recording -> an ID when due.
+ *   ID: on the first reply, then when "ID every" minutes have passed since
+ *   the last one (0 = on every reply); Morse (call, "ID wpm") and/or an MP3.
  *
- *   RX: I/Q 50 ksps -> 7 kHz channel FIR, /2 -> FM discriminator (Hz)
- *       -> nfm_dsp (25 kHz in, no pre-emphasis: the sender's is still on
- *       it, 300-3000 Hz band-pass drops its CTCSS) -> 8 kHz 14-bit
- *       the received deviation maps 1:1 to ours (8191 = 2.5 kHz).
- *   Squelch: channel power against a tracked noise floor (+N dB, menu).
+ *   DTMF remote control (when "DTMF PIN" is not 0): a recording that holds
+ *   *<PIN><cmd># is not replayed; the command is run and answered in Morse.
+ *     0 mute (listen for commands only)   1 unmute
+ *     2<d> power -15 + 5*d dBm (d 0..7)    3 ID now
+ *     4 status                              (wrong PIN / unknown: "ERR")
+ *
+ *   RX DSP: I/Q 50 ksps -> 7 kHz channel FIR, /2 -> FM discriminator (Hz)
+ *       -> nfm_dsp (25 kHz in, no pre-emphasis: the sender's is still on it,
+ *       300-3000 Hz band-pass drops its CTCSS) -> 8 kHz 14-bit; the received
+ *       deviation maps 1:1 to ours (8191 = 2.5 kHz).
+ *   CTCSS RX: the discriminator output, 2x moving average + /25 -> 1 kHz,
+ *       Goertzel 0.5 s blocks at the tone and +-6 Hz.
  *
  * Off at every boot: a receiver that transmits by itself is switched on by
- * hand (menu 5 / console PARROT 1).
+ * hand (menu 5 / console PARROT 1 / web).
  */
 #ifndef PARROT_H
 #define PARROT_H
@@ -30,6 +41,7 @@ extern "C" {
 void parrot_init(void);
 void parrot_enable(bool on);
 bool parrot_on(void);
+void parrot_retune(void);                                        /* RF settings changed */
 void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps);   /* every I/Q block */
 void parrot_tick(uint32_t now_ms);
 void parrot_status(char *b, int n);                              /* "listen", "rec 3.2 s", "TX" */
@@ -37,11 +49,12 @@ void parrot_level(char *b, int n);                               /* "-62/-78" po
 void parrot_set_call(const char *call);                          /* NVS */
 const char *parrot_call(void);
 void parrot_debug(bool on);                                      /* console PARDBG: level lines */
+uint32_t parrot_hz(bool tx);                                     /* nominal (no trim) */
 
 /* ---- implemented by main.cpp ---- */
-bool parrot_host_key(void);      /* the nfm_seq is loaded: key the TX on the NFM settings (no I/Q->A0 prep) */
-bool parrot_host_tx_idle(void);  /* no TX of any kind, link free */
-void parrot_host_tune(void);     /* FG23: I/Q, 50 ksps, the NFM channel (+ trim) */
+bool parrot_host_key(uint32_t hz, long dbm, long ctcss_dhz);    /* the nfm_seq is loaded: key the TX (no I/Q->A0 prep) */
+bool parrot_host_tx_idle(void);                                  /* no TX of any kind, link free */
+void parrot_host_tune(uint32_t hz);                              /* FG23: I/Q, 50 ksps, this frequency */
 #ifdef __cplusplus
 }
 #endif

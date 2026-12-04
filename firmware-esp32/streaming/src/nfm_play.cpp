@@ -452,6 +452,8 @@ void nfm_rx_byte(uint8_t c)
 
 /* ===================== web: list / upload / delete =================== */
 static WebServer *s_web = NULL;
+static void (*s_web_hook)(void *) = NULL;
+void nfm_web_hook(void (*reg)(void *server)) { s_web_hook = reg; }
 static File       s_up;
 static char       s_up_name[44];
 static bool       s_up_ok = false;
@@ -493,7 +495,8 @@ static void web_page(void)
   h += F("<form method=post action=/upload enctype=multipart/form-data><input type=file name=file accept='.mp3'> "
          "<input type=submit value=Upload></form><p>MP3, mono or stereo, 8-48 kHz. Speech: 32 kbps is plenty "
          "(the channel is 300-3000 Hz). Transmit from the device menu: 4 NFM TX.</p>"
-         "<p>Command line: <code>curl -F file=@talk.mp3 http://&lt;ip&gt;:8081/upload</code></p>");
+         "<p>Command line: <code>curl -F file=@talk.mp3 http://&lt;ip&gt;:8081/upload</code></p>"
+         "<p><a href=/parrot>Parrot settings</a></p>");
   s_web->send(200, "text/html", h);
 }
 
@@ -589,6 +592,7 @@ void nfm_play_tick(uint32_t now)
   s_web->on("/list", HTTP_GET, web_list);
   s_web->on("/del", HTTP_GET, web_del);
   s_web->on("/upload", HTTP_POST, web_after_upload, web_upload);
+  if (s_web_hook) s_web_hook(s_web);
   s_web->begin();
   NFM_OUT.printf("NFM: file server http://%s:%d/\n", WiFi.localIP().toString().c_str(), NFM_HTTP_PORT);
 }
