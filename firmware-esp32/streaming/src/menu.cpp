@@ -248,7 +248,7 @@ void menu_set_nfm_trim(int32_t hz)
 }
 
 /* ===================== item model ===================================== */
-typedef enum { MI_SUB, MI_VALUE, MI_ACTION, MI_ENUM, MI_INT, MI_BOOL } mi_type_t;
+typedef enum { MI_SUB, MI_VALUE, MI_ACTION, MI_ENUM, MI_INT, MI_BOOL, MI_TEXT } mi_type_t;
 
 typedef struct mi {
   const char   *label;
@@ -260,7 +260,15 @@ typedef struct mi {
   const char *const *opts; int nopts;             /* MI_ENUM */
   int32_t       min, max, step, coarse;           /* MI_INT */
   const char   *unit;
+  void (*set)(const char *txt);                   /* MI_TEXT: commit (get() shows the current text) */
 } mi_t;
+
+/* MI_TEXT editor: up to TXT_MAX characters, LEFT/RIGHT move the cursor,
+ * UP/DOWN step the character, OK commits, BACK cancels. A space ends the text. */
+#define TXT_MAX 10
+static const char TXT_SET[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/";
+static char s_txt[TXT_MAX + 1];
+static int  s_txt_pos = 0;
 
 /* ---- live value getters ---- */
 static menu_host_info_t s_info;
@@ -398,7 +406,7 @@ static const mi_t M_PARROT[] = {
   { "ID every m",MI_INT,   NULL, 0, NULL, NULL, &s_set.par_idmin,  NULL, 0, 0, 60, 1, 5 },
   { "ID file #", MI_INT,   NULL, 0, NULL, NULL, &s_set.par_idfile, NULL, 0, 1, NFM_MAX_FILES, 1, 4 },
   { "ID wpm",    MI_INT,   NULL, 0, NULL, NULL, &s_set.par_wpm,    NULL, 0, 5, 40, 1, 5 },
-  { "Call",      MI_VALUE, NULL, 0, g_par_call },
+  { "Call",      MI_TEXT,  NULL, 0, g_par_call, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, parrot_set_call },
   { "DTMF PIN",  MI_INT,   NULL, 0, NULL, NULL, &s_set.par_pin,    NULL, 0, 0, 9999, 1, 100 },
   { "Web",       MI_VALUE, NULL, 0, g_par_web },
 };
@@ -446,6 +454,10 @@ static void draw_row(const level_t *L, int i)
     case MI_ACTION: snprintf(v, sizeof v, "[OK]"); break;
     case MI_ENUM:   snprintf(v, sizeof v, "%s", it->opts[*it->val]); break;
     case MI_BOOL:   snprintf(v, sizeof v, "%s", *it->val ? "ON" : "OFF"); break;
+    case MI_TEXT:
+      if (sel && s_editing) snprintf(v, sizeof v, "%s", s_txt);      /* fixed TXT_MAX width, cursor drawn below */
+      else if (it->get) it->get(v, sizeof v);
+      break;
     case MI_INT:
       if (it->min >= 100000000) {                      /* a frequency in Hz: MHz, 4 decimals */
         uint32_t f = (uint32_t)*it->val;
@@ -460,6 +472,8 @@ static void draw_row(const level_t *L, int i)
   uint16_t vfg = (it->type == MI_VALUE) ? (sel ? TFTC_BLACK : TFTC_YELLOW) : fg;
   if (sel && s_editing) vfg = TFTC_RED;
   tft_text(TFT_W - 4 - len * 12, y + 2, 2, vfg, bg, v);
+  if (sel && s_editing && it->type == MI_TEXT)                          /* cursor: a bar under the character */
+    tft_fill(TFT_W - 4 - (TXT_MAX - s_txt_pos) * 12, y + ROW_H - 3, 12, 2, TFTC_RED);
 }
 
 static void draw_level(void)
@@ -471,7 +485,8 @@ static void draw_level(void)
   int last = L->top + ROWS; if (last > L->n) last = L->n;
   for (int i = L->top; i < last; i++) draw_row(L, i);
   tft_text(4, TFT_H - 12, 1, TFTC_DARKGREY, TFTC_BLACK,
-           s_editing ? "<> step  ^v coarse  OK=set  BACK=cancel"
+           s_editing ? ((L->items[L->sel].type == MI_TEXT) ? "<> cursor  ^v letter  OK=set  BACK=cancel"
+                                                            : "<> step  ^v coarse  OK=set  BACK=cancel")
                      : "^v move  OK=select  BACK=up  <>=change");
   s_has_values = false;
   for (int i = 0; i < L->n; i++) if (L->items[i].type == MI_VALUE) s_has_values = true;
@@ -541,6 +556,29 @@ void menu_key(menu_key_t k, uint32_t now)
   level_t *L = &s_stack[s_depth];
   const mi_t *it = (L->n > 0) ? &L->items[L->sel] : NULL;
 
+  if (s_editing && it && it->type == MI_TEXT) {
+    char *c = &s_txt[s_txt_pos];
+    const char *p = strchr(TXT_SET, *c); int ci = p ? (int)(p - TXT_SET) : 0, nset = (int)sizeof TXT_SET - 1;
+    switch (k) {
+      case MK_LEFT:  if (s_txt_pos > 0) s_txt_pos--; break;
+      case MK_RIGHT: if (s_txt_pos < TXT_MAX - 1) s_txt_pos++; break;
+      case MK_UP:    *c = TXT_SET[(ci + 1) % nset]; break;
+      case MK_DOWN:  *c = TXT_SET[(ci + nset - 1) % nset]; break;
+      case MK_OK: {
+        char t[TXT_MAX + 1]; int n = 0;
+        for (int i = 0; i < TXT_MAX && s_txt[i] != ' '; i++) t[n++] = s_txt[i];   /* up to the first space */
+        t[n] = 0;
+        s_editing = false;
+        if (n && it->set) { it->set(t); MENU_OUT.printf("MENU: %s = %s\n", it->label, t); }
+        draw_level(); return;
+      }
+      case MK_BACK:  s_editing = false; draw_level(); return;
+      default: return;
+    }
+    draw_row(L, L->sel);
+    return;
+  }
+
   if (s_editing && it && it->type == MI_INT) {
     int32_t v = *it->val;
     switch (k) {
@@ -582,6 +620,8 @@ void menu_key(menu_key_t k, uint32_t now)
         case MI_INT:    s_editing = true; s_edit_backup = *it->val; draw_level(); break;
         case MI_ENUM:   *it->val = (*it->val + 1) % it->nopts; item_changed(it, now); draw_level(); break;
         case MI_BOOL:   *it->val = !*it->val; item_changed(it, now); draw_row(L, L->sel); break;
+        case MI_TEXT:   { char cur[24] = ""; if (it->get) it->get(cur, sizeof cur);
+                          snprintf(s_txt, sizeof s_txt, "%-10.10s", cur); s_txt_pos = 0; s_editing = true; draw_level(); } break;
         default: break;
       }
       break;
@@ -595,7 +635,8 @@ void menu_key(menu_key_t k, uint32_t now)
         *it->val = !*it->val; item_changed(it, now); draw_row(L, L->sel);
       } else if (it->type == MI_INT) {
         s_editing = true; s_edit_backup = *it->val; draw_level();
-      }
+      } else if (it->type == MI_TEXT) { char cur[24] = ""; if (it->get) it->get(cur, sizeof cur);
+                          snprintf(s_txt, sizeof s_txt, "%-10.10s", cur); s_txt_pos = 0; s_editing = true; draw_level(); }
       break;
     default: break;
   }
