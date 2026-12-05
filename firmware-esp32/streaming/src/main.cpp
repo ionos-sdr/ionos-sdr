@@ -2013,6 +2013,15 @@ static ui_page_t op_page(op_mode_t m)
   }
 }
 
+/* a demodulator's channel with the board trim (Hz at 446 MHz = a crystal
+ * error, scaled to the frequency): the parrot's Calibrate / AFC also puts
+ * APRS, CW and AIS on frequency */
+static void op_tune_trimmed(uint32_t khz)
+{
+  int64_t hz = (int64_t)khz * 1000 + (int64_t)menu_settings()->nfm_trim * (int64_t)khz * 1000 / 446006250LL;
+  if (rtl_pending_set((uint32_t)(hz / 1000))) rtl_pending_set_frac((uint16_t)(hz % 1000));
+}
+
 /* the I/Q modes' frequency and rate; on-chip modes: nothing (the rm sequence did it) */
 static void op_apply_iq(void)
 {
@@ -2020,9 +2029,9 @@ static void op_apply_iq(void)
   int32_t Rd = menu_decim() < 8 ? 8 : menu_decim();             /* the ESP demods need <= 50 ksps */
   switch (s_op) {
     case OP_IQ:     menu_host_tune((uint32_t)m->freq_khz); menu_host_set_decim(menu_decim()); break;
-    case OP_APRS:   menu_host_tune(UI_APRS_KHZ);           menu_host_set_decim(Rd); break;
-    case OP_CW:     menu_host_tune((uint32_t)m->freq_khz); menu_host_set_decim(Rd); break;
-    case OP_AIS_IQ: menu_host_tune(ais_mode_tune_khz());   menu_host_set_decim(ais_mode_decim()); break;
+    case OP_APRS:   op_tune_trimmed(UI_APRS_KHZ);           menu_host_set_decim(Rd); break;
+    case OP_CW:     op_tune_trimmed((uint32_t)m->freq_khz); menu_host_set_decim(Rd); break;
+    case OP_AIS_IQ: op_tune_trimmed(ais_mode_tune_khz());   menu_host_set_decim(ais_mode_decim()); break;
     case OP_PARROT:
       if (!parrot_on()) {
         parrot_enable(true);

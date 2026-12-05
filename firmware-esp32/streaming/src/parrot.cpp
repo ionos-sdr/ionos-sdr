@@ -61,7 +61,10 @@ static bool      s_cal_req = false;                        /* "Calibrate": the n
 static int       s_afc_sign = 1;                           /* self-check flips it if a correction made it worse */
 static float     s_prev_off = 0.0f;                        /* offset that the last correction was made from */
 static bool      s_prev_corr = false;
-static long      s_cal_done = 0x7fffffff;                  /* the last calibration's correction, Hz at 446 MHz */
+static long      s_cal_done = 0x7fffffff;
+static double    s_snr_sum = 0.0;                          /* mean SNR of the recording, dB over the floor */
+static uint32_t  s_snr_n = 0;
+static float     s_last_snr = 0.0f;                  /* the last calibration's correction, Hz at 446 MHz */
 static bool      s_floor_ok = false;
 static int       s_above = 0;
 static uint32_t  s_below_ms = 0, s_open_ms = 0;
@@ -304,7 +307,7 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
     if (s_pdb < s_floor) s_floor += 0.3f * (s_pdb - s_floor); else s_floor += 0.01f;
     if (s_pdb > thr) {
       if (++s_above >= OPEN_BLK) {
-        s_st = P_REC; s_rec_n = 0; s_open_ms = now; s_below_ms = 0; s_off_sum = 0.0; s_off_n = 0;
+        s_st = P_REC; s_rec_n = 0; s_open_ms = now; s_below_ms = 0; s_off_sum = 0.0; s_off_n = 0; s_snr_sum = 0.0; s_snr_n = 0;
         dsp_restart(); tone_reset();
         PAR_OUT.printf("PARROT: open  %.1f dB (floor %.1f, +%ld)\n", (double)s_pdb, (double)s_floor, (long)m->par_sq);
       }
@@ -318,6 +321,7 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
     s_st = P_LISTEN; s_ign = true; s_above = 0;
     return;
   }
+  if (s_pdb > thr) { s_snr_sum += s_pdb - s_floor; s_snr_n++; }
   int k = nfm_dsp_run(s_dsp, aud, na, out, (int)(sizeof out / sizeof out[0]));
   int32_t lim = rec_max(), room = lim - s_rec_n;
   if (k > room) k = room;
@@ -329,8 +333,9 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
     if (!full) { int32_t n = s_rec_n - TAIL_MS * 8; s_rec_n = n > 0 ? n : 0; }
     s_off_ok = s_off_n >= 20000u;                            /* >= 0.8 s of carrier */
     if (s_off_ok) s_last_off = (float)(s_off_sum / s_off_n);
-    PAR_OUT.printf("PARROT: close, %.1f s recorded%s, RX offset %s%+.0f Hz\n", s_rec_n / 8000.0, full ? " (time-out)" : "",
-                   s_off_ok ? "" : "(short) ", (double)(s_off_ok ? s_last_off : 0.0f));
+    s_last_snr = s_snr_n ? (float)(s_snr_sum / s_snr_n) : 0.0f;
+    PAR_OUT.printf("PARROT: close, %.1f s recorded%s, RX offset %s%+.0f Hz, SNR %.0f dB\n", s_rec_n / 8000.0, full ? " (time-out)" : "",
+                   s_off_ok ? "" : "(short) ", (double)(s_off_ok ? s_last_off : 0.0f), (double)s_last_snr);
     s_st = P_WAIT; s_t = now; s_above = 0;
     if (full) s_ign = true;                              /* time-out: wait for the carrier to drop */
   }
@@ -362,6 +367,12 @@ static bool afc_update(void)
   bool cal = s_cal_req;
   if (!s_off_ok || (!cal && !m->par_afc)) { if (cal) PAR_OUT.println("PARROT: calibrate - transmission too short, waiting"); return false; }
   float off = s_last_off;
+  /* a weak or noisy carrier gives a meaningless mean: AFC needs 20 dB, Calibrate 15 dB */
+  if (s_last_snr < (cal ? 15.0f : 20.0f)) {
+    PAR_OUT.printf("PARROT: %s skipped - SNR %.0f dB too low\n", cal ? "calibrate" : "AFC", (double)s_last_snr);
+    if (cal) snprintf(s_last, sizeof s_last, "cal: signal too weak");
+    return false;
+  }
   if (s_prev_corr && fabsf(s_prev_off) > 300.0f && fabsf(off) > 1.5f * fabsf(s_prev_off)) {
     s_afc_sign = -s_afc_sign;
     PAR_OUT.printf("PARROT: AFC made it worse (%+.0f -> %+.0f Hz): sign flipped\n", (double)s_prev_off, (double)off);
@@ -370,6 +381,7 @@ static bool afc_update(void)
   if (!cal && fabsf(off) < 150.0f) return false;
   float k = cal ? 1.0f : 0.8f;
   double hz446 = (double)off * k * s_afc_sign * (double)PMR_BASE_HZ / (double)parrot_hz(false);   /* trim is Hz at 446 MHz */
+  if (!cal) { if (hz446 > 600.0) hz446 = 600.0; else if (hz446 < -600.0) hz446 = -600.0; }   /* AFC: small steps, never a jump */
   long nt = lround((double)m->nfm_trim + hz446);
   if (nt > 20000) nt = 20000; else if (nt < -20000) nt = -20000;
   PAR_OUT.printf("PARROT: %s offset %+.0f Hz -> trim %+ld -> %+ld Hz\n", cal ? "CALIBRATE" : "AFC", (double)off, (long)m->nfm_trim, nt);
