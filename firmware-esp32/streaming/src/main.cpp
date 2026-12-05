@@ -2098,6 +2098,20 @@ extern "C" void op_label(char *b, int n, uint16_t *col)
   if (col) *col = c;
 }
 
+/* resistive touch: a tap opens the menu / goes to menu_touch (two samples 30 ms apart = a press) */
+static bool s_touch_dbg = false;
+static void touch_tick(uint32_t now)
+{
+  static uint32_t t = 0; static int down = 0;
+  if (now - t < 30u) return;
+  t = now;
+  int x, y;
+  if (!tft_touch(&x, &y)) { down = 0; return; }
+  if (++down != 2) return;                                     /* once per press */
+  if (s_touch_dbg) DIAG.printf("TOUCH: %d,%d\n", x, y);
+  if (!menu_is_open()) menu_open(); else menu_touch(x, y, now);
+}
+
 static void op_tick(uint32_t now)
 {
   if (s_op_pend != OP_N && !op_tx() && (int32_t)(now - s_op_pend_ms) >= 0) {
@@ -3122,6 +3136,15 @@ static void console_dispatch(const char *cmd)
 #endif
   /* Mode switch without the buttons (field tests over TCP 2323) */
   if (!strcmp(cmd, "AISGO"))  { op_request(OP_AIS_IQ, "AISGO");  return; }
+  if (!strcmp(cmd, "TCAL"))   { tft_touch_calibrate(); return; }
+  if (!strncmp(cmd, "TOUCH", 5)) {                              /* TOUCH1/0: log taps; TOUCH: 3 s raw readout */
+    if (cmd[5] == '1' || cmd[5] == '0') { s_touch_dbg = cmd[5] == '1'; return; }
+    DIAG.printf("TOUCH: %s\n", tft_touch_calibrated() ? "calibrated" : "NOT calibrated (TCAL)");
+    for (int i = 0; i < 30; i++) { int x, y, z, sx, sy; bool r = tft_touch_raw(&x, &y, &z); bool p = tft_touch(&sx, &sy);
+      if (r || p) DIAG.printf("  raw %d,%d z %d  screen %s %d,%d\n", x, y, z, p ? "yes" : "no", p ? sx : -1, p ? sy : -1);
+      delay(100); }
+    return;
+  }
   if (!strncmp(cmd, "OP", 2) && (!cmd[2] || cmd[2] == ' ')) {      /* OP [n]: the operating mode */
     if (cmd[2]) { int m = atoi(cmd + 3); if (m >= 0 && m < OP_N) op_request((op_mode_t)m, "console"); }
     char l[32]; uint16_t c; op_label(l, sizeof l, &c);
@@ -4050,6 +4073,7 @@ void loop()
   nfm_restart_tick(now);
   parrot_tick(now);
   op_tick(now);
+  touch_tick(now);
   rm_tick(now);
   fg23_stall_tick(now);
   usbhost_tick(now);

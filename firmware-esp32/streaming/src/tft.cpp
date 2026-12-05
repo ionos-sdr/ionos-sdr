@@ -35,6 +35,15 @@
                                        * two outputs cannot share one wire. */
 #define TFT_FREQ   40000000
 
+/* Resistive touch (XPT2046 on the ER-TFTM024-3), sharing the TFT's SPI bus
+ * (header 33/34/32 = TFT SCK/MOSI/MISO), own CS. ionos-mini pin map v2:
+ * TCH_A GPIO8 = CS, TCH_B GPIO21 = PENIRQ. The IRQ line is not used: the
+ * controller is polled (pressure), so a swapped/unfitted IRQ cannot hide it. */
+#if BOARD_IONOS_MINI
+#define TCH_CS     8
+#define TCH_FREQ   1000000            /* the XPT2046 tops out near 2 MHz */
+#endif
+
 #define W         240
 #define H         320
 #define HDR_H      50                 /* fixed header */
@@ -46,6 +55,9 @@ class LGFX : public lgfx::LGFX_Device {
 public:
     lgfx::Bus_SPI       _bus;
     lgfx::Panel_ILI9341 _panel;
+#ifdef TCH_CS
+    lgfx::Touch_XPT2046 _touch;
+#endif
 
     LGFX(void) {
         {
@@ -82,6 +94,24 @@ public:
             c.bus_shared       = true;
             _panel.config(c);
         }
+#ifdef TCH_CS
+        {
+            auto c = _touch.config();
+            c.x_min = 300;  c.x_max = 3900;   /* raw defaults; a calibration (TCAL) replaces them */
+            c.y_min = 300;  c.y_max = 3900;
+            c.pin_int = -1;
+            c.bus_shared = true;
+            c.offset_rotation = 0;
+            c.spi_host = BRD_TFT_HOST;
+            c.freq = TCH_FREQ;
+            c.pin_sclk = PIN_SCK;
+            c.pin_mosi = PIN_MOSI;
+            c.pin_miso = PIN_MISO;
+            c.pin_cs   = TCH_CS;
+            _touch.config(c);
+            _panel.setTouch(&_touch);
+        }
+#endif
         setPanel(&_panel);
     }
 };
@@ -405,6 +435,70 @@ static void tft_task(void *arg)
     }
 }
 
+/* ===================== touch ========================================== */
+static char     s_mode_lbl[24];
+static uint16_t s_mode_col;
+#ifdef TCH_CS
+#include "nvs.h"
+static bool s_touch_cal = false;
+static void touch_load_cal(void)
+{
+    uint16_t c[8]; size_t n = sizeof c; nvs_handle_t h;
+    if (nvs_open("touch", NVS_READONLY, &h) != ESP_OK) return;
+    if (nvs_get_blob(h, "cal", c, &n) == ESP_OK && n == sizeof c) { lcd.setTouchCalibrate(c); s_touch_cal = true; }
+    nvs_close(h);
+}
+bool tft_touch(int *x, int *y)
+{
+    if (!s_ok) return false;
+    lgfx::touch_point_t tp;
+    lcd_lock();
+    int n = lcd.getTouch(&tp, 1);
+    lcd_unlock();
+    if (n <= 0 || tp.x < 0 || tp.y < 0 || tp.x >= W || tp.y >= H) return false;
+    *x = tp.x; *y = tp.y;
+    return true;
+}
+bool tft_touch_raw(int *x, int *y, int *z)
+{
+    if (!s_ok) return false;
+    lgfx::touch_point_t tp;
+    lcd_lock();
+    int n = lcd.getTouchRaw(&tp, 1);
+    lcd_unlock();
+    *x = n > 0 ? tp.x : -1; *y = n > 0 ? tp.y : -1; *z = n > 0 ? tp.size : 0;
+    return n > 0;
+}
+bool tft_touch_calibrated(void) { return s_touch_cal; }
+/* four corner targets, tap each; stored in NVS. Blocks the caller (~10 s). */
+void tft_touch_calibrate(void)
+{
+    if (!s_ok) return;
+    uint16_t c[8];
+    tft_overlay(true);
+    lcd_lock();
+    lcd.fillScreen(TFT_BLACK);
+    lcd.setTextSize(1); lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+    lcd.setCursor(30, 150); lcd.print("Touch: tap the arrow tips");
+    lcd.calibrateTouch(c, TFT_MAGENTA, TFT_BLACK, 15);
+    lcd.fillScreen(TFT_BLACK);
+    lcd.setTextColor(TFT_CYAN, TFT_BLACK); lcd.setTextSize(2); lcd.setCursor(6, 4); lcd.print("Ionos SDR");
+    lcd.drawFastHLine(0, HDR_H - 1, W, TFT_DARKGREY);
+    lcd_unlock();
+    s_touch_cal = true;
+    nvs_handle_t h;
+    if (nvs_open("touch", NVS_READWRITE, &h) == ESP_OK) { nvs_set_blob(h, "cal", c, sizeof c); nvs_commit(h); nvs_close(h); }
+    tft_set_mode(s_mode_lbl, s_mode_col);
+    TFT_OUT.printf("TFT: touch calibrated %u %u %u %u %u %u %u %u\n", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+    tft_overlay(false);
+}
+#else
+bool tft_touch(int *x, int *y) { (void)x; (void)y; return false; }
+bool tft_touch_raw(int *x, int *y, int *z) { *x = *y = -1; *z = 0; return false; }
+bool tft_touch_calibrated(void) { return false; }
+void tft_touch_calibrate(void) {}
+#endif
+
 /* ===================== initialisation ================================== */
 void tft_init(void)
 {
@@ -462,6 +556,10 @@ void tft_init(void)
     if (n > 5 || attempt >= 2) break;
   }
 
+#ifdef TCH_CS
+    touch_load_cal();
+    TFT_OUT.printf("TFT: touch XPT2046 CS GPIO%d, %s\n", TCH_CS, s_touch_cal ? "calibrated" : "NOT calibrated (console TCAL / menu 7 SYSTEM > Touch cal)");
+#endif
     xTaskCreatePinnedToCore(tft_task, "tft", 5120, NULL, 1, &s_task, 0);
     TFT_OUT.printf("TFT: ILI9341 alive (SPI2, 40 MHz, %dx%d, header %d px, "
                    "waterfall %d rows)\n", W, H, HDR_H, VSA);
@@ -578,6 +676,7 @@ void tft_set_mode(const char *label, uint16_t col)
 {
     if (!s_ok) return;
     char b[24];
+    if (label != s_mode_lbl) { snprintf(s_mode_lbl, sizeof s_mode_lbl, "%s", label ? label : ""); s_mode_col = col; }
     snprintf(b, sizeof b, "%-20.20s", label ? label : "");
     lcd_lock();
     lcd.setTextSize(1);

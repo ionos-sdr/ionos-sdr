@@ -78,6 +78,7 @@ void menu_open(void);
 void menu_close(void);
 void menu_key(menu_key_t k, uint32_t now_ms);
 void menu_tick(uint32_t now_ms);       /* idle timeout + live info refresh */
+void menu_touch(int x, int y, uint32_t now_ms);   /* a tap (screen coordinates) */
 const menu_settings_t *menu_settings(void);
 
 /* ---- implemented by main.cpp ---- */

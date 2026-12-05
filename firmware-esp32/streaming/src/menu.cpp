@@ -13,6 +13,8 @@
 
 #include <Arduino.h>
 #include <string.h>
+#include <stdlib.h>
+#include <math.h>
 #include <stdio.h>
 #include "nvs_flash.h"
 #include "devid.h"
@@ -177,6 +179,7 @@ static void apply_led(void)
 static void act_bench_start(void) { menu_host_console("Bs200,1000,200,8"); }
 static void act_bench_stop(void)  { menu_host_console("B0"); }
 static void act_save(void)        { nvs_save(); s_nvs_dirty = false; }
+static void act_tcal(void)        { tft_touch_calibrate(); menu_close(); }
 static void act_factory(void)
 {
   const menu_settings_t d = SET_DEFAULTS;
@@ -268,6 +271,9 @@ typedef struct mi {
 #define TXT_MAX 10
 static const char TXT_SET[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/";
 static char s_txt[TXT_MAX + 1];
+static bool s_kbd = false;                        /* the touch keyboard is up (menu_touch) */
+static void kb_end(void);
+static void kb_commit(const struct mi *it, uint32_t now);
 static int  s_txt_pos = 0;
 
 /* ---- live value getters ---- */
@@ -360,6 +366,7 @@ static const mi_t M_SDR[] = {
 static const mi_t M_SYS[] = {
   { "LED bright", MI_INT, NULL, 0, NULL, apply_led, &s_set.led_bright, NULL, 0, 0, 255, 1, 10 },
   { "Save now",   MI_ACTION, NULL, 0, NULL, act_save },
+  { "Touch cal",  MI_ACTION, NULL, 0, NULL, act_tcal },
   { "Factory reset", MI_ACTION, NULL, 0, NULL, act_factory },
 };
 static const mi_t M_RADIO[] = {
@@ -536,7 +543,7 @@ void menu_open(void)
 void menu_close(void)
 {
   if (s_depth < 0) return;
-  s_depth = -1; s_editing = false;
+  s_depth = -1; s_editing = false; s_kbd = false;
   tft_overlay(false);
   tft_menu_owns(false);
   if (s_nvs_dirty) { nvs_save(); s_nvs_dirty = false; }
@@ -556,6 +563,7 @@ void menu_key(menu_key_t k, uint32_t now)
   level_t *L = &s_stack[s_depth];
   const mi_t *it = (L->n > 0) ? &L->items[L->sel] : NULL;
 
+  if (s_kbd) { if (k == MK_BACK) kb_end(); else if (k == MK_OK && it) kb_commit(it, now); return; }
   if (s_editing && it && it->type == MI_TEXT) {
     char *c = &s_txt[s_txt_pos];
     const char *p = strchr(TXT_SET, *c); int ci = p ? (int)(p - TXT_SET) : 0, nset = (int)sizeof TXT_SET - 1;
@@ -642,6 +650,117 @@ void menu_key(menu_key_t k, uint32_t now)
   }
 }
 
+/* ===================== touch (resistive, ionos-mini) =====================
+ * Menu closed: a tap opens it. In a list: tap a row = select it, tap the
+ * selected row again = OK (a number or text field opens an on-screen
+ * keyboard); tap the header / title = BACK; the bottom strip pages (left half
+ * up, right half down). The buttons keep working alongside. */
+static char s_kb[16];
+static int  s_kbn = 0;
+#define KB_Y0   104                 /* input line */
+#define KB_K0   128                 /* first key row */
+static const char *const KB_TXT[5][8] = {
+  { "A","B","C","D","E","F","G","H" }, { "I","J","K","L","M","N","O","P" },
+  { "Q","R","S","T","U","V","W","X" }, { "Y","Z","0","1","2","3","4","5" },
+  { "6","7","8","9","/","DEL","ESC","OK" } };
+static const char *const KB_NUM[4][4] = {
+  { "1","2","3","DEL" }, { "4","5","6","-" }, { "7","8","9","." }, { "ESC","0","OK","" } };
+
+static bool kb_is_freq(const mi_t *it) { return it->type == MI_INT && it->min >= 100000000; }
+
+static void kb_key(int x, int y, int w, int h, const char *t)
+{
+  if (!t[0]) return;
+  tft_fill(x + 1, y + 1, w - 2, h - 2, TFTC_DARKGREY);
+  tft_fill(x + 2, y + 2, w - 4, h - 4, TFTC_NAVY);
+  int len = (int)strlen(t), sz = len > 2 ? 1 : 2, cw = sz == 2 ? 12 : 6;
+  tft_text(x + (w - len * cw) / 2, y + (h - (sz == 2 ? 16 : 8)) / 2, sz, TFTC_WHITE, TFTC_NAVY, t);
+}
+static void kb_input(const mi_t *it)
+{
+  char b[40];
+  if (kb_is_freq(it)) snprintf(b, sizeof b, "%s MHz", s_kb);
+  else snprintf(b, sizeof b, "%s_", s_kb);
+  tft_fill(0, KB_Y0, TFT_W, 20, TFTC_BLACK);
+  tft_text(4, KB_Y0 + 2, 2, TFTC_YELLOW, TFTC_BLACK, b);
+}
+static void kb_draw(const mi_t *it)
+{
+  tft_fill(0, TFT_HDR_H, TFT_W, TFT_H - TFT_HDR_H, TFTC_BLACK);
+  tft_fill(0, TITLE_Y - 2, TFT_W, ROW_H, TFTC_NAVY);
+  tft_text(4, TITLE_Y, 2, TFTC_CYAN, TFTC_NAVY, it->label);
+  char now[24] = "";
+  if (it->type == MI_TEXT && it->get) it->get(now, sizeof now);
+  else if (kb_is_freq(it)) snprintf(now, sizeof now, "%.5f MHz", *it->val / 1e6);
+  else if (it->val) snprintf(now, sizeof now, "%ld  (%ld..%ld)", (long)*it->val, (long)it->min, (long)it->max);
+  tft_text(4, 82, 1, TFTC_DARKGREY, TFTC_BLACK, "now:");
+  tft_text(34, 82, 1, TFTC_WHITE, TFTC_BLACK, now);
+  if (it->type == MI_TEXT)
+    for (int r = 0; r < 5; r++) for (int c = 0; c < 8; c++) kb_key(c * 30, KB_K0 + r * 34, 30, 34, KB_TXT[r][c]);
+  else
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) kb_key(c * 60, KB_K0 + r * 44, 60, 44, KB_NUM[r][c]);
+  kb_input(it);
+}
+static void kb_start(const mi_t *it)
+{
+  s_kbd = true; s_editing = true; s_kbn = 0; s_kb[0] = 0;
+  if (it->type == MI_TEXT && it->get) { char cur[24]; it->get(cur, sizeof cur); snprintf(s_kb, 11, "%s", cur); s_kbn = (int)strlen(s_kb); }
+  kb_draw(it);
+}
+static void kb_end(void) { s_kbd = false; s_editing = false; draw_level(); }
+static void kb_commit(const mi_t *it, uint32_t now)
+{
+  if (it->type == MI_TEXT) {
+    if (s_kbn && it->set) { it->set(s_kb); MENU_OUT.printf("MENU: %s = %s\n", it->label, s_kb); }
+  } else if (s_kbn) {
+    double v = atof(s_kb);
+    int32_t n = kb_is_freq(it) ? (int32_t)lround(v * 1e6) : (int32_t)lround(v);
+    if (n < it->min || n > it->max) { tft_text(4, KB_Y0 + 2, 2, TFTC_RED, TFTC_BLACK, "out of range    "); return; }
+    *it->val = n; item_changed(it, now);
+    MENU_OUT.printf("MENU: %s = %ld\n", it->label, (long)n);
+  }
+  kb_end();
+}
+static void kb_hit(const mi_t *it, int x, int y, uint32_t now)
+{
+  const char *k = NULL;
+  if (y < KB_K0) return;
+  if (it->type == MI_TEXT) { int r = (y - KB_K0) / 34, c = x / 30; if (r < 5 && c < 8) k = KB_TXT[r][c]; }
+  else { int r = (y - KB_K0) / 44, c = x / 60; if (r < 4 && c < 4) k = KB_NUM[r][c]; }
+  if (!k || !k[0]) return;
+  if (!strcmp(k, "OK"))  { kb_commit(it, now); return; }
+  if (!strcmp(k, "ESC")) { kb_end(); return; }
+  if (!strcmp(k, "DEL")) { if (s_kbn) s_kb[--s_kbn] = 0; }
+  else if (s_kbn < (it->type == MI_TEXT ? TXT_MAX : 12)) {
+    if (!strcmp(k, "-") && s_kbn) return;                 /* minus only first */
+    if (!strcmp(k, ".") && strchr(s_kb, '.')) return;
+    s_kb[s_kbn++] = k[0]; s_kb[s_kbn] = 0;
+  }
+  kb_input(it);
+}
+
+void menu_touch(int x, int y, uint32_t now)
+{
+  if (s_depth < 0) { menu_open(); return; }
+  s_last_key_ms = now;
+  level_t *L = &s_stack[s_depth];
+  const mi_t *it = (L->n > 0) ? &L->items[L->sel] : NULL;
+  if (s_kbd && it) { kb_hit(it, x, y, now); return; }
+  if (s_editing) { menu_key(MK_OK, now); return; }              /* a button edit in progress: tap = set */
+  if (y < ROW_Y0 - 2) { menu_key(MK_BACK, now); return; }
+  if (y >= TFT_H - 16) {                                        /* bottom strip: page */
+    if (L->n <= ROWS) return;
+    if (x < TFT_W / 2) L->top = L->top >= ROWS ? L->top - ROWS : 0;
+    else L->top = (L->top + ROWS < L->n - ROWS) ? L->top + ROWS : L->n - ROWS;
+    L->sel = L->top; draw_level(); return;
+  }
+  int i = L->top + (y - ROW_Y0) / ROW_H;
+  if (i < L->top || i >= L->n || i >= L->top + ROWS) return;
+  if (i != L->sel) { int old = L->sel; L->sel = i; draw_row(L, old); draw_row(L, i); return; }
+  if (it && (it->type == MI_TEXT || it->type == MI_INT)) { kb_start(it); return; }
+  menu_key(MK_OK, now);
+}
+
 void menu_tick(uint32_t now)
 {
   if (s_nvs_dirty && now - s_nvs_dirty_ms >= 2000) { nvs_save(); s_nvs_dirty = false; }
@@ -651,7 +770,7 @@ void menu_tick(uint32_t now)
    * 'now' - unsigned that was ~49 days of idle and closed the menu at once */
   if ((int32_t)(now - s_last_key_ms) >= (int32_t)MENU_IDLE_MS) { MENU_OUT.println("MENU: idle close"); menu_close(); return; }
   s_par_on = (op_mode() == OP_PARROT);                       /* live, whoever switched it */
-  if (s_has_values && now - s_info_ms >= 1000) {
+  if (s_has_values && !s_kbd && now - s_info_ms >= 1000) {
     info_refresh(now);
     const level_t *L = &s_stack[s_depth];
     int last = L->top + ROWS; if (last > L->n) last = L->n;

@@ -37,6 +37,11 @@ void tft_show(const tft_stat_t *s);      /* header, every 2 s */
  * "PRT 446.007 listen", red "TX 446.007 -15dBm"): drawn at once on a change. */
 void tft_set_mode(const char *label, uint16_t col);
 bool tft_ok(void);
+/* resistive touch (ionos-mini: XPT2046, CS GPIO8): screen coordinates of a press */
+bool tft_touch(int *x, int *y);
+bool tft_touch_raw(int *x, int *y, int *z);   /* console TOUCH: raw ADC + pressure */
+bool tft_touch_calibrated(void);
+void tft_touch_calibrate(void);               /* 4 corner targets, NVS "touch"/"cal"; blocks ~10 s */
 
 /* One scan row into the waterfall. Call from the same place as
  * oled_spec.push(). Non-blocking: copies into a row buffer and notifies the
