@@ -35,7 +35,7 @@ const int     MENU_DECIM_N = 5;
  * NFM TX: file 1, PMR ch 1, MINIMUM power (-15: the PA floor is ~-14 dBm), no CTCSS, once */
 /* parrot: PMR ch 1 (free: 433.500), simplex, -15 dBm, no CTCSS, 60 s, 600 ms, 20 wpm, DTMF off */
 #define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 1, 10, 1, 1, -15, 0, 0, 0, 10, 1, 1, 1, 10, \
-                       0, 1, 433500000, 0, 433500000, -15, 0, 0, 60, 600, 20, 0, 1 }
+                       0, 1, 433500000, 0, 433500000, -15, 0, 0, 60, 600, 20, 0, 1, 0 }
 static menu_settings_t s_set = SET_DEFAULTS;
 static bool     s_nvs_dirty = false;
 static uint32_t s_nvs_dirty_ms = 0;
@@ -87,6 +87,7 @@ static void nvs_load(void)
   nvs_get_i32(h, "pwm",   &s_set.par_wpm);
   nvs_get_i32(h, "ppn",   &s_set.par_pin);
   nvs_get_i32(h, "paf",   &s_set.par_afc);
+  nvs_get_i32(h, "ten",   &s_set.touch_en);
   nvs_close(h);
   if (s_set.nfm_trim < -20000 || s_set.nfm_trim > 20000) s_set.nfm_trim = 0;
   if (s_set.par_sq < 3 || s_set.par_sq > 40) s_set.par_sq = 10;
@@ -107,6 +108,7 @@ static void nvs_load(void)
   if (s_set.par_wpm < 5 || s_set.par_wpm > 40) s_set.par_wpm = 20;
   if (s_set.par_pin < 0 || s_set.par_pin > 9999) s_set.par_pin = 0;
   s_set.par_afc = s_set.par_afc ? 1 : 0;
+  s_set.touch_en = s_set.touch_en ? 1 : 0;
   if (s_set.rx_mode < 0 || s_set.rx_mode >= OP_STORED_N) s_set.rx_mode = OP_APRS;
   if (s_set.adsb_thr < 4 || s_set.adsb_thr > 40) s_set.adsb_thr = 10;
   if (s_set.nfm_file < 1 || s_set.nfm_file > 16) s_set.nfm_file = 1;
@@ -157,6 +159,7 @@ static void nvs_save(void)
   nvs_set_i32(h, "pwm",   s_set.par_wpm);
   nvs_set_i32(h, "ppn",   s_set.par_pin);
   nvs_set_i32(h, "paf",   s_set.par_afc);
+  nvs_set_i32(h, "ten",   s_set.touch_en);
   nvs_commit(h);
   nvs_close(h);
   MENU_OUT.println("MENU: settings saved");
@@ -320,6 +323,8 @@ static const char *g_par_call(char *b, int n){ snprintf(b, n, "%s", parrot_call(
 static const char *g_par_tx(char *b, int n)  { uint32_t f = parrot_hz(true);  snprintf(b, n, "%lu.%04lu%s", (unsigned long)(f / 1000000u), (unsigned long)((f % 1000000u + 50u) / 100u), op_tx_allowed(f) ? "" : "!"); return b; }
 static const char *g_par_rx(char *b, int n)  { uint32_t f = parrot_hz(false); snprintf(b, n, "%lu.%04lu", (unsigned long)(f / 1000000u), (unsigned long)((f % 1000000u + 50u) / 100u)); return b; }
 static void act_par_cal(void)                { parrot_calibrate(); }
+/* the Calibrate row says where it is: armed -> talk, then the correction it made */
+static const char *g_par_cal(char *b, int n) { parrot_cal_text(b, n); return b; }
 static const char *g_par_off(char *b, int n) { bool v; float o = parrot_last_offset(&v); if (v) snprintf(b, n, "%+.0f Hz", (double)o); else snprintf(b, n, "-"); return b; }
 static const char *g_par_web(char *b, int n) { snprintf(b, n, ":%d/parrot", NFM_HTTP_PORT); return b; }
 
@@ -371,6 +376,7 @@ static const mi_t M_SDR[] = {
 static const mi_t M_SYS[] = {
   { "LED bright", MI_INT, NULL, 0, NULL, apply_led, &s_set.led_bright, NULL, 0, 0, 255, 1, 10 },
   { "Save now",   MI_ACTION, NULL, 0, NULL, act_save },
+  { "Touch",      MI_BOOL,   NULL, 0, NULL, NULL, &s_set.touch_en },
   { "Touch cal",  MI_ACTION, NULL, 0, NULL, act_tcal },
   { "Factory reset", MI_ACTION, NULL, 0, NULL, act_factory },
 };
@@ -410,7 +416,7 @@ static const mi_t M_PARROT[] = {
   { "Power dBm", MI_INT,   NULL, 0, NULL, NULL, &s_set.par_pwr,    NULL, 0, -15, 20, 1, 5 },
   { "Trim Hz",   MI_INT,   NULL, 0, NULL, apply_par_rf, &s_set.nfm_trim, NULL, 0, -20000, 20000, 10, 500 },
   { "AFC",       MI_BOOL,  NULL, 0, NULL, NULL, &s_set.par_afc },
-  { "Calibrate", MI_ACTION,NULL, 0, NULL, act_par_cal },
+  { "Calibrate", MI_ACTION,NULL, 0, g_par_cal, act_par_cal },
   { "RX offset", MI_VALUE, NULL, 0, g_par_off },
   { "CTCSS TX",  MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_ctx,    OPT_CTCSS, 39 },
   { "CTCSS RX",  MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_crx,    OPT_CTCSS, 39 },
@@ -467,7 +473,7 @@ static void draw_row(const level_t *L, int i)
   switch (it->type) {
     case MI_SUB:    snprintf(v, sizeof v, ">"); break;
     case MI_VALUE:  if (it->get) it->get(v, sizeof v); break;
-    case MI_ACTION: snprintf(v, sizeof v, "[OK]"); break;
+    case MI_ACTION: if (it->get) it->get(v, sizeof v); else snprintf(v, sizeof v, "[OK]"); break;
     case MI_ENUM:   snprintf(v, sizeof v, "%s", it->opts[*it->val]); break;
     case MI_BOOL:   snprintf(v, sizeof v, "%s", *it->val ? "ON" : "OFF"); break;
     case MI_TEXT:
@@ -505,7 +511,7 @@ static void draw_level(void)
                                                             : "<> step  ^v coarse  OK=set  BACK=cancel")
                      : "^v move  OK=select  BACK=up  <>=change");
   s_has_values = false;
-  for (int i = 0; i < L->n; i++) if (L->items[i].type == MI_VALUE) s_has_values = true;
+  for (int i = 0; i < L->n; i++) if (L->items[i].type == MI_VALUE || L->items[i].get) s_has_values = true;
 }
 
 static void push_level(const mi_t *items, int n, const char *title)
@@ -783,6 +789,7 @@ void menu_tick(uint32_t now)
     info_refresh(now);
     const level_t *L = &s_stack[s_depth];
     int last = L->top + ROWS; if (last > L->n) last = L->n;
-    for (int i = L->top; i < last; i++) if (L->items[i].type == MI_VALUE) draw_row(L, i);
+    for (int i = L->top; i < last; i++)
+      if (L->items[i].type == MI_VALUE || (L->items[i].type == MI_ACTION && L->items[i].get)) draw_row(L, i);
   }
 }

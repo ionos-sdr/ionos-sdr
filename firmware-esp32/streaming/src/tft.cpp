@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
 #include <math.h>
+#include <algorithm>
 
 #ifndef TFT_OUT
 #define TFT_OUT Serial0
@@ -440,6 +441,8 @@ static char     s_mode_lbl[24];
 static uint16_t s_mode_col;
 #ifdef TCH_CS
 #include "nvs.h"
+#include <algorithm>
+#include <math.h>
 static bool s_touch_cal = false;
 static void touch_load_cal(void)
 {
@@ -470,26 +473,99 @@ bool tft_touch_raw(int *x, int *y, int *z)
     return n > 0;
 }
 bool tft_touch_calibrated(void) { return s_touch_cal; }
-/* four corner targets, tap each; stored in NVS. Blocks the caller (~10 s). */
+/* Calibration, done here instead of LovyanGFX's calibrateTouch (which took
+ * any reading - a damp ESD bag pressing on the panel made it useless):
+ * 4 targets 24 px inside the corners + a centre check, in the panel's native
+ * rotation 0 (that is what setTouchCalibrate's corner values refer to). Each
+ * target: the median of >= 8 raw samples above a pressure threshold, then a
+ * release. A linear fit raw = a + b*X + c*Y gives the raw values at the four
+ * screen corners. Centre error > 12 px -> start again (3 tries). */
+#define TCAL_Z    300
+static bool tcal_point(int px, int py, int *rx, int *ry, int nw, int nh, bool cal = false)
+{
+    lcd_lock();
+    lcd.fillRect(0, 0, nw, nh, TFT_BLACK);
+    lcd.drawFastHLine(px - 12, py, 25, TFT_MAGENTA); lcd.drawFastVLine(px, py - 12, 25, TFT_MAGENTA);
+    lcd.drawCircle(px, py, 6, TFT_MAGENTA);
+    lcd.setTextSize(1); lcd.setTextColor(TFT_WHITE, TFT_BLACK); lcd.setCursor(40, nh / 2 + 30); lcd.print("Touch: tap the centre of the cross");
+    lcd_unlock();
+    int xs[40], ys[40], n = 0;
+    uint32_t t0 = millis();
+    while (millis() - t0 < 20000) {                       /* wait for a firm press */
+        lgfx::touch_point_t tp; lcd_lock(); int k = cal ? lcd.getTouch(&tp, 1) : lcd.getTouchRaw(&tp, 1); lcd_unlock();
+        if (k > 0 && (cal || tp.size >= TCAL_Z)) { if (n < 40) { xs[n] = tp.x; ys[n] = tp.y; n++; } }
+        else if (n) break;                                /* released */
+        delay(10);
+    }
+    if (n < 8) return false;
+    std::sort(xs, xs + n); std::sort(ys, ys + n);
+    *rx = xs[n / 2]; *ry = ys[n / 2];
+    delay(300);
+    return true;
+}
+static bool lin_fit(const double *X, const double *Y, const double *v, double *abc)
+{
+    double s[3][4] = {{0}};                               /* normal equations, 3 unknowns */
+    for (int i = 0; i < 4; i++) {
+        double r[3] = { 1.0, X[i], Y[i] };
+        for (int a = 0; a < 3; a++) { for (int b = 0; b < 3; b++) s[a][b] += r[a] * r[b]; s[a][3] += r[a] * v[i]; }
+    }
+    for (int c = 0; c < 3; c++) {
+        int p = c; for (int r = c + 1; r < 3; r++) if (fabs(s[r][c]) > fabs(s[p][c])) p = r;
+        if (fabs(s[p][c]) < 1e-9) return false;
+        for (int k = 0; k < 4; k++) { double t = s[c][k]; s[c][k] = s[p][k]; s[p][k] = t; }
+        for (int r = 0; r < 3; r++) if (r != c) { double f = s[r][c] / s[c][c]; for (int k = 0; k < 4; k++) s[r][k] -= f * s[c][k]; }
+    }
+    for (int a = 0; a < 3; a++) abc[a] = s[a][3] / s[a][a];
+    return true;
+}
 void tft_touch_calibrate(void)
 {
     if (!s_ok) return;
-    uint16_t c[8];
     tft_overlay(true);
+    lcd_lock(); int rot = lcd.getRotation(); lcd.setRotation(0); int nw = lcd.width(), nh = lcd.height(); lcd_unlock();
+    const int M = 24;
+    const int PX[4] = { M, M, nw - 1 - M, nw - 1 - M }, PY[4] = { M, nh - 1 - M, M, nh - 1 - M };
+    bool ok = false; uint16_t c[8];
+    for (int tries = 0; tries < 3 && !ok; tries++) {
+        double X[4], Y[4], RX[4], RY[4]; bool got = true;
+        for (int i = 0; i < 4 && got; i++) {
+            int rx, ry; got = tcal_point(PX[i], PY[i], &rx, &ry, nw, nh);
+            X[i] = PX[i]; Y[i] = PY[i]; RX[i] = rx; RY[i] = ry;
+        }
+        double ax[3], ay[3];
+        if (!got || !lin_fit(X, Y, RX, ax) || !lin_fit(X, Y, RY, ay)) { TFT_OUT.println("TFT: touch cal - no press / bad fit, again"); continue; }
+        /* LovyanGFX corner order: i=0..3 -> x = (i & 2) ? w-1 : 0, y = (i & 1) ? h-1 : 0 */
+        for (int i = 0; i < 4; i++) {
+            double cx = (i & 2) ? nw - 1 : 0, cy = (i & 1) ? nh - 1 : 0;
+            double vx = ax[0] + ax[1] * cx + ax[2] * cy, vy = ay[0] + ay[1] * cx + ay[2] * cy;
+            c[i * 2] = (uint16_t)(vx < 0 ? 0 : vx > 4095 ? 4095 : vx); c[i * 2 + 1] = (uint16_t)(vy < 0 ? 0 : vy > 4095 ? 4095 : vy);
+        }
+        lcd_lock(); lcd.setTouchCalibrate(c); lcd_unlock();
+        /* centre check through the new calibration (screen coordinates, rotation 0) */
+        int sx, sy;
+        if (!tcal_point(nw / 2, nh / 2, &sx, &sy, nw, nh, true)) continue;
+        double err = hypot(sx - nw / 2, sy - nh / 2);
+        TFT_OUT.printf("TFT: touch cal try %d: centre error %.1f px\n", tries + 1, err);
+        ok = err <= 12.0;
+    }
     lcd_lock();
-    lcd.fillScreen(TFT_BLACK);
-    lcd.setTextSize(1); lcd.setTextColor(TFT_WHITE, TFT_BLACK);
-    lcd.setCursor(30, 150); lcd.print("Touch: tap the arrow tips");
-    lcd.calibrateTouch(c, TFT_MAGENTA, TFT_BLACK, 15);
+    lcd.setRotation(rot);
     lcd.fillScreen(TFT_BLACK);
     lcd.setTextColor(TFT_CYAN, TFT_BLACK); lcd.setTextSize(2); lcd.setCursor(6, 4); lcd.print("Ionos SDR");
     lcd.drawFastHLine(0, HDR_H - 1, W, TFT_DARKGREY);
+    if (ok) lcd.setTouchCalibrate(c);
     lcd_unlock();
-    s_touch_cal = true;
-    nvs_handle_t h;
-    if (nvs_open("touch", NVS_READWRITE, &h) == ESP_OK) { nvs_set_blob(h, "cal", c, sizeof c); nvs_commit(h); nvs_close(h); }
+    if (ok) {
+        s_touch_cal = true;
+        nvs_handle_t h;
+        if (nvs_open("touch", NVS_READWRITE, &h) == ESP_OK) { nvs_set_blob(h, "cal", c, sizeof c); nvs_commit(h); nvs_close(h); }
+        TFT_OUT.printf("TFT: touch calibrated %u %u %u %u %u %u %u %u\n", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+    } else {
+        TFT_OUT.println("TFT: touch calibration FAILED - old calibration kept");
+        touch_load_cal();
+    }
     tft_set_mode(s_mode_lbl, s_mode_col);
-    TFT_OUT.printf("TFT: touch calibrated %u %u %u %u %u %u %u %u\n", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
     tft_overlay(false);
 }
 #else

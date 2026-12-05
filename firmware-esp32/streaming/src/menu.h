@@ -62,6 +62,7 @@ typedef struct {
   int32_t par_wpm;       /* Morse ID speed */
   int32_t par_pin;       /* DTMF remote control PIN, 0 = off */
   int32_t par_afc;       /* parrot AFC: correct the board trim from each received carrier */
+  int32_t touch_en;      /* resistive touch on (default off: a damp bag on the panel taps by itself) */
 } menu_settings_t;
 
 void menu_set_nfm_trim(int32_t hz);    /* console NFMTRIM: set + save */

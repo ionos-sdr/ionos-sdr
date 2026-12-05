@@ -2102,12 +2102,15 @@ extern "C" void op_label(char *b, int n, uint16_t *col)
 static bool s_touch_dbg = false;
 static void touch_tick(uint32_t now)
 {
-  static uint32_t t = 0; static int down = 0;
+  static uint32_t t = 0; static int down = 0, lx = 0, ly = 0;
+  if (!menu_settings()->touch_en) { down = 0; return; }        /* off by default: menu 7 SYSTEM > Touch */
   if (now - t < 30u) return;
   t = now;
   int x, y;
   if (!tft_touch(&x, &y)) { down = 0; return; }
-  if (++down != 2) return;                                     /* once per press */
+  if (down && (abs(x - lx) > 15 || abs(y - ly) > 15)) down = 0; /* a wandering point is noise, not a tap */
+  lx = x; ly = y;
+  if (++down != 3) return;                                     /* 3 steady samples (60 ms) = one tap */
   if (s_touch_dbg) DIAG.printf("TOUCH: %d,%d\n", x, y);
   if (!menu_is_open()) menu_open(); else menu_touch(x, y, now);
 }

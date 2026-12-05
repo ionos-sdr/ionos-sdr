@@ -61,6 +61,7 @@ static bool      s_cal_req = false;                        /* "Calibrate": the n
 static int       s_afc_sign = 1;                           /* self-check flips it if a correction made it worse */
 static float     s_prev_off = 0.0f;                        /* offset that the last correction was made from */
 static bool      s_prev_corr = false;
+static long      s_cal_done = 0x7fffffff;                  /* the last calibration's correction, Hz at 446 MHz */
 static bool      s_floor_ok = false;
 static int       s_above = 0;
 static uint32_t  s_below_ms = 0, s_open_ms = 0;
@@ -372,12 +373,24 @@ static bool afc_update(void)
   long nt = lround((double)m->nfm_trim + hz446);
   if (nt > 20000) nt = 20000; else if (nt < -20000) nt = -20000;
   PAR_OUT.printf("PARROT: %s offset %+.0f Hz -> trim %+ld -> %+ld Hz\n", cal ? "CALIBRATE" : "AFC", (double)off, (long)m->nfm_trim, nt);
+  if (cal) s_cal_done = nt - m->nfm_trim;                    /* before the store: m is the live settings */
   menu_set_nfm_trim((int32_t)nt);
   s_prev_off = off; s_prev_corr = true; s_cal_req = false;
   return cal;
 }
 
-void parrot_calibrate(void) { s_cal_req = true; PAR_OUT.println("PARROT: calibrate - transmit (>1 s) on the parrot frequency"); }
+void parrot_calibrate(void)
+{
+  if (!s_on) { PAR_OUT.println("PARROT: calibrate - switch the parrot on first"); snprintf(s_last, sizeof s_last, "cal: parrot is off"); return; }
+  s_cal_req = true; PAR_OUT.println("PARROT: calibrate - transmit (>1 s) on the parrot frequency");
+}
+void parrot_cal_text(char *b, int n)
+{
+  if (!s_on) snprintf(b, n, "parrot off");
+  else if (s_cal_req) snprintf(b, n, "TALK now");
+  else if (s_cal_done != 0x7fffffff) snprintf(b, n, "done %+ld", s_cal_done);
+  else snprintf(b, n, "[OK]");
+}
 float parrot_last_offset(bool *valid) { if (valid) *valid = s_off_ok; return s_last_off; }
 
 static bool key_tx(void)

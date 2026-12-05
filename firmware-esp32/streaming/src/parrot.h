@@ -50,6 +50,7 @@ void parrot_set_call(const char *call);                          /* NVS */
 const char *parrot_call(void);
 void parrot_debug(bool on);                                      /* console PARDBG: level lines */
 uint32_t parrot_hz(bool tx);                                     /* nominal (no trim) */
+void parrot_cal_text(char *b, int n);                            /* menu: "[OK]", "TALK now", "done -1496" */
 void parrot_calibrate(void);                                     /* the next transmission (>0.8 s) sets the trim */
 float parrot_last_offset(bool *valid);                           /* Hz, the last transmission's carrier vs our LO */
 
