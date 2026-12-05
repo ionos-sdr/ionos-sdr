@@ -35,7 +35,7 @@ const int     MENU_DECIM_N = 5;
  * NFM TX: file 1, PMR ch 1, MINIMUM power (-15: the PA floor is ~-14 dBm), no CTCSS, once */
 /* parrot: PMR ch 1 (free: 433.500), simplex, -15 dBm, no CTCSS, 60 s, 600 ms, 20 wpm, DTMF off */
 #define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 1, 10, 1, 1, -15, 0, 0, 0, 10, 1, 1, 1, 10, \
-                       0, 1, 433500000, 0, 433500000, -15, 0, 0, 60, 600, 20, 0 }
+                       0, 1, 433500000, 0, 433500000, -15, 0, 0, 60, 600, 20, 0, 1 }
 static menu_settings_t s_set = SET_DEFAULTS;
 static bool     s_nvs_dirty = false;
 static uint32_t s_nvs_dirty_ms = 0;
@@ -86,6 +86,7 @@ static void nvs_load(void)
   nvs_get_i32(h, "pdl",   &s_set.par_dly);
   nvs_get_i32(h, "pwm",   &s_set.par_wpm);
   nvs_get_i32(h, "ppn",   &s_set.par_pin);
+  nvs_get_i32(h, "paf",   &s_set.par_afc);
   nvs_close(h);
   if (s_set.nfm_trim < -20000 || s_set.nfm_trim > 20000) s_set.nfm_trim = 0;
   if (s_set.par_sq < 3 || s_set.par_sq > 40) s_set.par_sq = 10;
@@ -105,6 +106,7 @@ static void nvs_load(void)
   if (s_set.par_dly < 200 || s_set.par_dly > 5000) s_set.par_dly = 600;
   if (s_set.par_wpm < 5 || s_set.par_wpm > 40) s_set.par_wpm = 20;
   if (s_set.par_pin < 0 || s_set.par_pin > 9999) s_set.par_pin = 0;
+  s_set.par_afc = s_set.par_afc ? 1 : 0;
   if (s_set.rx_mode < 0 || s_set.rx_mode >= OP_STORED_N) s_set.rx_mode = OP_APRS;
   if (s_set.adsb_thr < 4 || s_set.adsb_thr > 40) s_set.adsb_thr = 10;
   if (s_set.nfm_file < 1 || s_set.nfm_file > 16) s_set.nfm_file = 1;
@@ -154,6 +156,7 @@ static void nvs_save(void)
   nvs_set_i32(h, "pdl",   s_set.par_dly);
   nvs_set_i32(h, "pwm",   s_set.par_wpm);
   nvs_set_i32(h, "ppn",   s_set.par_pin);
+  nvs_set_i32(h, "paf",   s_set.par_afc);
   nvs_commit(h);
   nvs_close(h);
   MENU_OUT.println("MENU: settings saved");
@@ -316,6 +319,8 @@ static const char *g_par_lvl(char *b, int n) { parrot_level(b, n); return b; }
 static const char *g_par_call(char *b, int n){ snprintf(b, n, "%s", parrot_call()); return b; }
 static const char *g_par_tx(char *b, int n)  { uint32_t f = parrot_hz(true);  snprintf(b, n, "%lu.%04lu%s", (unsigned long)(f / 1000000u), (unsigned long)((f % 1000000u + 50u) / 100u), op_tx_allowed(f) ? "" : "!"); return b; }
 static const char *g_par_rx(char *b, int n)  { uint32_t f = parrot_hz(false); snprintf(b, n, "%lu.%04lu", (unsigned long)(f / 1000000u), (unsigned long)((f % 1000000u + 50u) / 100u)); return b; }
+static void act_par_cal(void)                { parrot_calibrate(); }
+static const char *g_par_off(char *b, int n) { bool v; float o = parrot_last_offset(&v); if (v) snprintf(b, n, "%+.0f Hz", (double)o); else snprintf(b, n, "-"); return b; }
 static const char *g_par_web(char *b, int n) { snprintf(b, n, ":%d/parrot", NFM_HTTP_PORT); return b; }
 
 /* ---- enum option tables ---- */
@@ -403,6 +408,10 @@ static const mi_t M_PARROT[] = {
   { "TX MHz",    MI_VALUE, NULL, 0, g_par_tx },
   { "RX MHz",    MI_VALUE, NULL, 0, g_par_rx },
   { "Power dBm", MI_INT,   NULL, 0, NULL, NULL, &s_set.par_pwr,    NULL, 0, -15, 20, 1, 5 },
+  { "Trim Hz",   MI_INT,   NULL, 0, NULL, apply_par_rf, &s_set.nfm_trim, NULL, 0, -20000, 20000, 10, 500 },
+  { "AFC",       MI_BOOL,  NULL, 0, NULL, NULL, &s_set.par_afc },
+  { "Calibrate", MI_ACTION,NULL, 0, NULL, act_par_cal },
+  { "RX offset", MI_VALUE, NULL, 0, g_par_off },
   { "CTCSS TX",  MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_ctx,    OPT_CTCSS, 39 },
   { "CTCSS RX",  MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_crx,    OPT_CTCSS, 39 },
   { "Squelch dB",MI_INT,   NULL, 0, NULL, NULL, &s_set.par_sq,     NULL, 0, 3, 40, 1, 5 },

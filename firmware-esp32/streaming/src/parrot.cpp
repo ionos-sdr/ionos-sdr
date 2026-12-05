@@ -51,6 +51,16 @@ static nfm_dsp_t *s_dsp = NULL;
 static int16_t   *s_rec = NULL;
 static volatile int32_t s_rec_n = 0;
 static float     s_pdb = -200.0f, s_floor = 0.0f;
+/* AFC: the received carrier's mean offset (discriminator DC) corrects the board
+ * trim - a crystal that moved with temperature shifts RX and TX alike */
+static double    s_off_sum = 0.0;
+static uint32_t  s_off_n = 0;
+static float     s_last_off = 0.0f;                        /* Hz, last transmission (+ = above our LO) */
+static bool      s_off_ok = false;
+static bool      s_cal_req = false;                        /* "Calibrate": the next transmission sets the trim */
+static int       s_afc_sign = 1;                           /* self-check flips it if a correction made it worse */
+static float     s_prev_off = 0.0f;                        /* offset that the last correction was made from */
+static bool      s_prev_corr = false;
 static bool      s_floor_ok = false;
 static int       s_above = 0;
 static uint32_t  s_below_ms = 0, s_open_ms = 0;
@@ -81,7 +91,7 @@ static uint32_t trimmed(uint32_t f)
 
 static void ch_design(void)
 {
-  const float fc = 7000.0f / FS_IN;                       /* cycles/sample */
+  const float fc = 8500.0f / FS_IN;                       /* cycles/sample: 7 kHz + room for a crystal that moved */
   float sum = 0.0f;
   for (int n = 0; n < CH_TAPS; n++) {
     float m = n - (CH_TAPS - 1) / 2.0f, x = 2.0f * fc * m;
@@ -260,6 +270,7 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
   int na = 0;
   float pacc = 0.0f; int pn = 0;
   const bool rec = (s_st == P_REC), tone = rec && s_g_dhz;
+  const bool afc_on = rec && (millis() - s_open_ms) > 300u;    /* skip the squelch-open transient */
   for (int k = 0; k < nsamp; k++) {
     s_xi[s_xp] = s_xi[s_xp + CH_TAPS] = iq[2 * k];
     s_xq[s_xp] = s_xq[s_xp + CH_TAPS] = iq[2 * k + 1];
@@ -273,6 +284,7 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
     s_pi = i; s_pq = q;
     float hz = atan2f(im, re) * (FS_D / (2.0f * (float)M_PI));
     if (tone) tone_feed(hz);
+    if (rec && afc_on) { s_off_sum += hz; s_off_n++; }
     float v = hz * (32768.0f / 5000.0f);
     if (v > 32767.0f) v = 32767.0f; else if (v < -32767.0f) v = -32767.0f;
     if (na < (int)(sizeof aud / sizeof aud[0])) aud[na++] = (int16_t)v;
@@ -291,7 +303,7 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
     if (s_pdb < s_floor) s_floor += 0.3f * (s_pdb - s_floor); else s_floor += 0.01f;
     if (s_pdb > thr) {
       if (++s_above >= OPEN_BLK) {
-        s_st = P_REC; s_rec_n = 0; s_open_ms = now; s_below_ms = 0;
+        s_st = P_REC; s_rec_n = 0; s_open_ms = now; s_below_ms = 0; s_off_sum = 0.0; s_off_n = 0;
         dsp_restart(); tone_reset();
         PAR_OUT.printf("PARROT: open  %.1f dB (floor %.1f, +%ld)\n", (double)s_pdb, (double)s_floor, (long)m->par_sq);
       }
@@ -314,7 +326,10 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
   bool full = s_rec_n >= lim;
   if ((s_below_ms && now - s_below_ms >= CLOSE_MS) || full) {
     if (!full) { int32_t n = s_rec_n - TAIL_MS * 8; s_rec_n = n > 0 ? n : 0; }
-    PAR_OUT.printf("PARROT: close, %.1f s recorded%s\n", s_rec_n / 8000.0, full ? " (time-out)" : "");
+    s_off_ok = s_off_n >= 20000u;                            /* >= 0.8 s of carrier */
+    if (s_off_ok) s_last_off = (float)(s_off_sum / s_off_n);
+    PAR_OUT.printf("PARROT: close, %.1f s recorded%s, RX offset %s%+.0f Hz\n", s_rec_n / 8000.0, full ? " (time-out)" : "",
+                   s_off_ok ? "" : "(short) ", (double)(s_off_ok ? s_last_off : 0.0f));
     s_st = P_WAIT; s_t = now; s_above = 0;
     if (full) s_ign = true;                              /* time-out: wait for the carrier to drop */
   }
@@ -335,6 +350,35 @@ static void add_id(uint32_t now)
   if ((m->par_id & 2) && nfm_file_name((int)m->par_idfile - 1)) { if (m->par_id & 1) nfm_seq_silence(300); nfm_seq_file((int)m->par_idfile - 1); }
   s_last_id = now; s_id_ever = true;
 }
+
+/* after a transmission: correct the board trim from the measured offset.
+ * Calibrate: always, in full. AFC: beyond 150 Hz, 80 % of it. A correction that
+ * made the next offset clearly worse means the I/Q sense is the other way round:
+ * the sign flips. Returns true for a calibration (answered in Morse, not replayed). */
+static bool afc_update(void)
+{
+  const menu_settings_t *m = M();
+  bool cal = s_cal_req;
+  if (!s_off_ok || (!cal && !m->par_afc)) { if (cal) PAR_OUT.println("PARROT: calibrate - transmission too short, waiting"); return false; }
+  float off = s_last_off;
+  if (s_prev_corr && fabsf(s_prev_off) > 300.0f && fabsf(off) > 1.5f * fabsf(s_prev_off)) {
+    s_afc_sign = -s_afc_sign;
+    PAR_OUT.printf("PARROT: AFC made it worse (%+.0f -> %+.0f Hz): sign flipped\n", (double)s_prev_off, (double)off);
+  }
+  s_prev_corr = false;
+  if (!cal && fabsf(off) < 150.0f) return false;
+  float k = cal ? 1.0f : 0.8f;
+  double hz446 = (double)off * k * s_afc_sign * (double)PMR_BASE_HZ / (double)parrot_hz(false);   /* trim is Hz at 446 MHz */
+  long nt = lround((double)m->nfm_trim + hz446);
+  if (nt > 20000) nt = 20000; else if (nt < -20000) nt = -20000;
+  PAR_OUT.printf("PARROT: %s offset %+.0f Hz -> trim %+ld -> %+ld Hz\n", cal ? "CALIBRATE" : "AFC", (double)off, (long)m->nfm_trim, nt);
+  menu_set_nfm_trim((int32_t)nt);
+  s_prev_off = off; s_prev_corr = true; s_cal_req = false;
+  return cal;
+}
+
+void parrot_calibrate(void) { s_cal_req = true; PAR_OUT.println("PARROT: calibrate - transmit (>1 s) on the parrot frequency"); }
+float parrot_last_offset(bool *valid) { if (valid) *valid = s_off_ok; return s_last_off; }
 
 static bool key_tx(void)
 {
@@ -401,7 +445,14 @@ void parrot_tick(uint32_t now)
       PAR_OUT.println("PARROT: too short, no reply"); snprintf(s_last, sizeof s_last, "too short"); s_st = P_LISTEN; break;
     }
     if (!parrot_host_tx_idle()) break;           /* someone else holds the transmitter */
-    bool cmd = dtmf_command(now);
+    bool cal = afc_update();                     /* may correct the trim: the reply goes out on the new one */
+    bool cmd = cal || dtmf_command(now);
+    if (cal) {
+      char t[24]; long o = lroundf(s_last_off);
+      snprintf(t, sizeof t, "CAL %s%ld", o < 0 ? "M" : "", labs(o));
+      nfm_seq_clear(); nfm_seq_silence(200); nfm_seq_morse(t, m->par_wpm, 800);
+      snprintf(s_last, sizeof s_last, "cal: offset %+ld Hz, trim %+ld", o, (long)m->nfm_trim);
+    }
     if (!cmd) {
       if (s_mute) { PAR_OUT.println("PARROT: muted, no reply"); snprintf(s_last, sizeof s_last, "muted, %.1f s heard", s_rec_n / 8000.0); s_st = P_LISTEN; break; }
       nfm_seq_clear();
@@ -440,7 +491,7 @@ void parrot_status(char *b, int n)
   switch (s_st) {
   case P_OFF:    snprintf(b, n, "off"); break;
   case P_TUNE:   snprintf(b, n, "tuning"); break;
-  case P_LISTEN: snprintf(b, n, s_mute ? "mute" : "listen"); break;
+  case P_LISTEN: snprintf(b, n, s_cal_req ? "cal: talk" : s_mute ? "mute" : "listen"); break;
   case P_REC:    snprintf(b, n, "rec %.1fs", s_rec_n / 8000.0); break;
   case P_WAIT:   snprintf(b, n, "reply.."); break;
   case P_TX:     snprintf(b, n, "TX"); break;
@@ -523,6 +574,8 @@ static void web_parrot(void)
     m->par_idfile= argl("idfile", 1, NFM_MAX_FILES, m->par_idfile);
     m->par_wpm   = argl("wpm", 5, 40, m->par_wpm);
     m->par_pin   = argl("pin", 0, 9999, m->par_pin);
+    m->par_afc   = argl("afc", 0, 1, m->par_afc);
+    m->nfm_trim  = argl("trim", -20000, 20000, m->nfm_trim);
     if (s_srv->hasArg("call")) parrot_set_call(s_srv->arg("call").c_str());
     menu_save();
     bool on = argl("on", 0, 1, s_on ? 1 : 0) != 0;
@@ -550,6 +603,8 @@ static void web_parrot(void)
   w_sel(h, "Split RX", "split", (int)m->par_split, 2, o_onoff);
   w_mhz(h, "RX MHz", "rx", (uint32_t)m->par_rxhz, "split on: cross-band / split RX");
   w_int(h, "Power dBm", "pwr", m->par_pwr, "-15..20");
+  w_int(h, "Trim Hz", "trim", m->nfm_trim, "board carrier trim, Hz at 446 MHz (also menu 4)");
+  w_sel(h, "AFC", "afc", (int)m->par_afc, 2, o_onoff);
   w_sel(h, "CTCSS TX", "ctx", (int)m->par_ctx, 39, o_ctcss);
   w_sel(h, "CTCSS RX", "crx", (int)m->par_crx, 39, o_ctcss);
   w_int(h, "Squelch dB", "sq", m->par_sq, "above the noise floor, 3..40");

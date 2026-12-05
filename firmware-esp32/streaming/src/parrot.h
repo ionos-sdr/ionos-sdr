@@ -50,6 +50,8 @@ void parrot_set_call(const char *call);                          /* NVS */
 const char *parrot_call(void);
 void parrot_debug(bool on);                                      /* console PARDBG: level lines */
 uint32_t parrot_hz(bool tx);                                     /* nominal (no trim) */
+void parrot_calibrate(void);                                     /* the next transmission (>0.8 s) sets the trim */
+float parrot_last_offset(bool *valid);                           /* Hz, the last transmission's carrier vs our LO */
 
 /* ---- implemented by main.cpp ---- */
 bool parrot_host_key(uint32_t hz, long dbm, long ctcss_dhz);    /* the nfm_seq is loaded: key the TX (no I/Q->A0 prep) */
