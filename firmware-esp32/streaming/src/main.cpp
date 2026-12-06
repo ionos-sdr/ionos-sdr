@@ -1539,7 +1539,7 @@ static uint8_t  fm_len = 0;
  * paces the bytes itself at 16000 B/s (100 ms ahead) - the FG23's 300 ms
  * jitter buffer and +-0.8 % trim absorb the clock difference. */
 static uint8_t  fm_src = 0;              /* 0: TCP client (pmr_tx.py), 1: nfm_play */
-static char     fm_hdr[6][20];
+static char     fm_hdr[7][20];
 static uint8_t  fm_hdr_n = 0, fm_hdr_i = 0;
 static int64_t  fm_t0_us = 0;
 static uint32_t fm_under = 0;            /* local: silence bytes sent because the decoder lagged */
@@ -1807,17 +1807,19 @@ static bool nfm_pending_go(void)
  * trim, Nd, Nc, Nl, Np), then 'N2'. prep: take the FG23 out of any on-chip
  * mode first (AMS, A0 + 1.5 s); the parrot skips it (the FG23 streams I/Q). */
 static long s_tx_dbm = 0;                 /* the running TX's power, for the displays */
-static void nfm_key(uint32_t hz, long p, long c, bool prep)
+static void nfm_key(uint32_t hz, long p, long c, bool prep, uint32_t dcs = 0)
 {
+  if (p > MENU_PWR_MAX) p = MENU_PWR_MAX;                                 /* the 10 dBm radio board */
   nfm_freq_hz = hz; s_tx_dbm = p;
   fm_hdr_n = 0;
   snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "F%lu.%03lu", (unsigned long)(hz / 1000u), (unsigned long)(hz % 1000u));
-  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nd2500");             /* +-2.5 kHz peak, CTCSS included */
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nd2500");             /* +-2.5 kHz peak, CTCSS/DCS included */
   snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nc%ld", c);
-  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nl350");              /* CTCSS deviation, Hz */
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nl%d", dcs ? 500 : 350);   /* CTCSS / DCS deviation, Hz */
+  snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Nx%lu", (unsigned long)dcs);   /* DCS word, 0 = off (replaces CTCSS) */
   snprintf(fm_hdr[fm_hdr_n++], sizeof fm_hdr[0], "Np%ld", p);
-  DIAG.printf("NFM: key %lu.%05lu MHz, %ld dBm, CTCSS %ld.%ld Hz\n",
-              (unsigned long)(hz / 1000000u), (unsigned long)((hz % 1000000u) / 10u), p, c / 10, c % 10);
+  DIAG.printf("NFM: key %lu.%05lu MHz, %ld dBm, CTCSS %ld.%ld Hz, DCS %06lX\n",
+              (unsigned long)(hz / 1000000u), (unsigned long)((hz % 1000000u) / 10u), p, c / 10, c % 10, (unsigned long)dcs);
   rm_reset();
   if (prep) { rm_push(">AMS", 300); rm_push(">A0", 1500); }
   rm_push("NFMGO", 0);
@@ -1830,12 +1832,12 @@ static uint32_t nfm_menu_hz(void)
   return (uint32_t)((int32_t)(446006250u + (uint32_t)(m->nfm_ch - 1) * 12500u) + m->nfm_trim);
 }
 
-extern "C" bool parrot_host_key(uint32_t hz, long dbm, long ctcss_dhz)
+extern "C" bool parrot_host_key(uint32_t hz, long dbm, long ctcss_dhz, uint32_t dcs)
 {
   if (fm_state != 0 || s_fm_active || nfm_pending_go() || dry_on) return false;
   if (rs_onchip() || op_mode() != OP_PARROT) return false;          /* the FG23 is not ours for TX now */
   if (!op_tx_allowed(hz)) { DIAG.printf("PARROT: TX %lu Hz outside the allowed bands - refused\n", (unsigned long)hz); return false; }
-  nfm_key(hz, dbm, ctcss_dhz, false);
+  nfm_key(hz, dbm, ctcss_dhz, false, dcs);
   return true;
 }
 extern "C" bool parrot_host_tx_idle(void)
@@ -3202,7 +3204,8 @@ static void console_dispatch(const char *cmd)
   if (!strncmp(cmd, "PARSET", 6)) {   /* PARSET [key val]: parrot settings in RAM (no NVS save) - measurements */
     menu_settings_t *m = menu_settings_rw();
     struct { const char *k; int32_t *v; long lo, hi; } T[] = {
-      { "sq", &m->par_sq, 3, 40 }, { "pwr", &m->par_pwr, -15, 20 }, { "ctx", &m->par_ctx, 0, 38 }, { "crx", &m->par_crx, 0, 38 },
+      { "sq", &m->par_sq, 3, 40 }, { "pwr", &m->par_pwr, -15, MENU_PWR_MAX }, { "ctx", &m->par_ctx, 0, 38 }, { "crx", &m->par_crx, 0, 38 },
+      { "dtx", &m->par_dtx, 0, MENU_DCS_N - 1 }, { "drx", &m->par_drx, 0, MENU_DCS_N - 1 },
       { "tot", &m->par_tot, 5, 60 }, { "dly", &m->par_dly, 200, 5000 }, { "beep", &m->par_beep, 0, 1 }, { "id", &m->par_id, 0, 3 },
       { "idmin", &m->par_idmin, 0, 60 }, { "afc", &m->par_afc, 0, 1 }, { "pin", &m->par_pin, 0, 9999 }, { "band", &m->par_band, 0, 1 },
       { "ch", &m->par_ch, 1, 16 }, { "txhz", &m->par_txhz, 100000000, 1000000000 }, { "split", &m->par_split, 0, 1 },
@@ -3211,6 +3214,7 @@ static void console_dispatch(const char *cmd)
     int n = sscanf(cmd + 6, " %11s %ld", k, &v);
     if (n == 2 && !strcmp(k, "chbw"))   { parrot_set_ch((int)v, 0); return; }
     if (n == 2 && !strcmp(k, "chtaps")) { parrot_set_ch(0, (int)v); return; }
+    if (n >= 1 && !strcmp(k, "save"))   { menu_save(); DIAG.println("PARSET: saved to NVS"); return; }
     bool found = n < 1, rt = false;
     for (auto &e : T) if (n == 2 && !strcmp(k, e.k)) {
       found = true;
@@ -3221,6 +3225,7 @@ static void console_dispatch(const char *cmd)
     if (rt) parrot_retune();
     String s = "PARCFG:";
     for (auto &e : T) { s += ' '; s += e.k; s += '='; s += String((long)*e.v); }
+    s += " ("; s += menu_dcs_name((int)m->par_dtx); s += '/'; s += menu_dcs_name((int)m->par_drx); s += ')';
     DIAG.println(s);
     return;
   }

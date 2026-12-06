@@ -63,7 +63,14 @@ typedef struct {
   int32_t par_pin;       /* DTMF remote control PIN, 0 = off */
   int32_t par_afc;       /* parrot AFC: correct the board trim from each received carrier */
   int32_t touch_en;      /* resistive touch on (default off: a damp bag on the panel taps by itself) */
+  int32_t par_dtx;       /* DCS TX: 0 off, 1..104 code N, 105..208 code I (menu_dcs_word) */
+  int32_t par_drx;       /* DCS RX code squelch, same index */
 } menu_settings_t;
+
+/* TX power ceiling: the BRD4265B is the 10 dBm radio board (ID2, SA44B
+ * 2026-12-04: +10.6 dBm at a 10 dBm request, saturating ~12 dBm above it) */
+#define MENU_PWR_MAX 12
+#define MENU_DCS_N   209                               /* 0 off + 104 N + 104 I */
 
 void menu_set_nfm_trim(int32_t hz);    /* console NFMTRIM: set + save */
 menu_settings_t *menu_settings_rw(void);  /* web page / DTMF: change, then menu_save() */
@@ -117,6 +124,8 @@ bool menu_host_busy(void);                          /* NFM TX running: the menu 
 bool menu_host_nfm_live(void);                      /* a local NFM TX is on (or being keyed) */
 void menu_host_parrot(int on);                      /* parrot on/off (never stored: off at boot) */
 int  menu_ctcss_dhz(int idx);                       /* CTCSS table: 0.1 Hz, 0 = off */
+uint32_t menu_dcs_word(int idx);                    /* DCS: 23-bit Golay word, bit 0 first on air; 0 = off */
+const char *menu_dcs_name(int idx);                 /* "off", "D023N", "D023I" */
 void menu_host_nfm_restart(const char *nfmplay, uint32_t delay_ms);  /* re-key with these settings */
 
 #ifdef __cplusplus

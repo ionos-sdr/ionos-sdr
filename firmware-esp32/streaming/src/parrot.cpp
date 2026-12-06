@@ -80,6 +80,20 @@ static int       s_g_dhz = 0;                              /* tone the coefficie
 static bool      s_tone_seen = false;
 static float     s_tone_a = 0.0f;                          /* last block: Hz deviation at the tone */
 
+/* DCS detector on the same 1 kHz stream: DC removal (tau 0.5 s), 8 bit-clock
+ * phases at 134.4 bit/s, integrate-and-dump per bit, the last 23 bits of each
+ * phase against the expected word (<= 2 bit errors); two matches 0.12..0.5 s
+ * apart (two words) = the code is there. */
+#define DCS_PH 8
+static uint32_t  s_dcs_word = 0;                           /* expected word (N or I), 0 = no DCS RX */
+static float     s_dcs_dc = 0.0f;
+static int       s_dcs_n = 0;                              /* samples since the reset (DC seed) */
+static float     s_dcs_acc[DCS_PH], s_dcs_sum[DCS_PH];
+static uint32_t  s_dcs_reg[DCS_PH];
+static uint32_t  s_dcs_t = 0, s_dcs_last = 0;              /* ms counter of the 1 kHz stream, last match */
+static int       s_dcs_best = 99;                          /* fewest bit errors seen (debug) */
+static bool      s_dcs_seen = false;
+
 static const menu_settings_t *M(void) { return menu_settings(); }
 
 uint32_t parrot_hz(bool tx)
@@ -131,7 +145,35 @@ static void tone_reset(void)
     const float f[3] = { dhz / 10.0f, dhz / 10.0f - 6.0f, dhz / 10.0f + 6.0f };
     for (int k = 0; k < 3; k++) s_gc[k] = 2.0f * cosf(2.0f * (float)M_PI * f[k] / 1000.0f);
   }
+  s_dcs_word = menu_dcs_word((int)M()->par_drx);
+  s_dcs_dc = 0.0f; s_dcs_n = 0; s_dcs_t = 0; s_dcs_last = 0; s_dcs_best = 99; s_dcs_seen = false;
+  for (int j = 0; j < DCS_PH; j++) { s_dcs_acc[j] = (float)j / DCS_PH; s_dcs_sum[j] = 0.0f; s_dcs_reg[j] = 0; }
 }
+
+/* one 1 kHz sample (Hz deviation, sinc^2 low-passed) */
+static void dcs_feed(float x)
+{
+  s_dcs_t++;
+  if (s_dcs_n < 40) { s_dcs_dc += x / 40.0f; s_dcs_n++; return; }   /* seed the DC with the first 40 ms */
+  s_dcs_dc += (x - s_dcs_dc) * (1.0f / 500.0f);
+  float v = x - s_dcs_dc;
+  for (int j = 0; j < DCS_PH; j++) {
+    s_dcs_sum[j] += v;
+    s_dcs_acc[j] += 0.1344f;                              /* 134.4 bit/s at 1 kHz */
+    if (s_dcs_acc[j] < 1.0f) continue;
+    s_dcs_acc[j] -= 1.0f;
+    s_dcs_reg[j] = (s_dcs_reg[j] >> 1) | ((s_dcs_sum[j] > 0.0f ? 1u : 0u) << 22);   /* bit 0 = sent first */
+    s_dcs_sum[j] = 0.0f;
+    int e = __builtin_popcount((s_dcs_reg[j] ^ s_dcs_word) & 0x7FFFFFu);
+    if (e < s_dcs_best) s_dcs_best = e;
+    if (e <= 2) {
+      uint32_t dt = s_dcs_t - s_dcs_last;
+      if (s_dcs_last && dt >= 120u && dt <= 500u) s_dcs_seen = true;
+      if (!s_dcs_last || dt >= 120u) s_dcs_last = s_dcs_t;
+    }
+  }
+}
+
 /* one 25 kHz discriminator sample (Hz) */
 static inline void tone_feed(float hz)
 {
@@ -140,6 +182,8 @@ static inline void tone_feed(float hz)
   if (++s_dec_n < 25) return;
   float x = s_dec_acc * (1.0f / 625.0f);                  /* sinc^2 /25 -> 1 kHz, gain 1 */
   s_dec_acc = 0.0f; s_dec_n = 0;
+  if (s_dcs_word) dcs_feed(x);
+  if (!s_g_dhz) return;
   for (int k = 0; k < 3; k++) { float s0 = x + s_gc[k] * s_g1[k] - s_g2[k]; s_g2[k] = s_g1[k]; s_g1[k] = s0; }
   if (++s_g_n < 500) return;
   float a[3];
@@ -286,7 +330,7 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
   static int16_t aud[160], out[200];
   int na = 0;
   float pacc = 0.0f; int pn = 0;
-  const bool rec = (s_st == P_REC), tone = rec && s_g_dhz;
+  const bool rec = (s_st == P_REC), tone = rec && (s_g_dhz || s_dcs_word);
   const bool afc_on = rec && (millis() - s_open_ms) > 300u;    /* skip the squelch-open transient */
   const int N = s_ch_taps;
   if (s_xp >= N) s_xp = 0;
@@ -330,9 +374,12 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
     return;
   }
   /* P_REC */
-  if (s_g_dhz && !s_tone_seen && now - s_open_ms >= TONE_WAIT_MS) {
-    PAR_OUT.printf("PARROT: no CTCSS %.1f Hz (%.0f Hz dev), ignored\n", s_g_dhz / 10.0, (double)s_tone_a);
-    snprintf(s_last, sizeof s_last, "no CTCSS, ignored");
+  /* RX CTCSS and/or DCS set: either one present lets the transmission in */
+  const bool gated = s_g_dhz || s_dcs_word, passed = (s_g_dhz && s_tone_seen) || (s_dcs_word && s_dcs_seen);
+  if (gated && !passed && now - s_open_ms >= TONE_WAIT_MS) {
+    if (s_g_dhz) PAR_OUT.printf("PARROT: no CTCSS %.1f Hz (%.0f Hz dev), ignored\n", s_g_dhz / 10.0, (double)s_tone_a);
+    if (s_dcs_word) PAR_OUT.printf("PARROT: no DCS %s (best %d bit errors), ignored\n", menu_dcs_name((int)M()->par_drx), s_dcs_best);
+    snprintf(s_last, sizeof s_last, s_g_dhz ? "no CTCSS, ignored" : "no DCS, ignored");
     s_st = P_LISTEN; s_ign = true; s_above = 0;
     return;
   }
@@ -351,6 +398,8 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
     s_last_snr = s_snr_n ? (float)(s_snr_sum / s_snr_n) : 0.0f;
     PAR_OUT.printf("PARROT: close, %.1f s recorded%s, RX offset %s%+.0f Hz, SNR %.0f dB\n", s_rec_n / 8000.0, full ? " (time-out)" : "",
                    s_off_ok ? "" : "(short) ", (double)(s_off_ok ? s_last_off : 0.0f), (double)s_last_snr);
+    if (s_dcs_word) PAR_OUT.printf("PARROT: DCS %s %s (best %d bit errors)\n", menu_dcs_name((int)M()->par_drx),
+                                   s_dcs_seen ? "OK" : "not seen", s_dcs_best);
     s_st = P_WAIT; s_t = now; s_above = 0;
     if (full) s_ign = true;                              /* time-out: wait for the carrier to drop */
   }
@@ -426,7 +475,8 @@ float parrot_last_offset(bool *valid) { if (valid) *valid = s_off_ok; return s_l
 static bool key_tx(void)
 {
   const menu_settings_t *m = M();
-  return nfm_seq_start(false) && parrot_host_key(trimmed(parrot_hz(true)), m->par_pwr, menu_ctcss_dhz((int)m->par_ctx));
+  return nfm_seq_start(false) && parrot_host_key(trimmed(parrot_hz(true)), m->par_pwr, menu_ctcss_dhz((int)m->par_ctx),
+                                                 menu_dcs_word((int)m->par_dtx));
 }
 
 /* DTMF command in the recording? Builds the answer into the sequence.
@@ -450,7 +500,7 @@ static bool dtmf_command(uint32_t now)
       case '0': s_mute = true;  snprintf(ans, sizeof ans, "MUTE"); break;
       case '1': s_mute = false; snprintf(ans, sizeof ans, "ON"); break;
       case '2':
-        if (c[1] >= '0' && c[1] <= '7') { m->par_pwr = -15 + 5 * (c[1] - '0'); if (m->par_pwr > 20) m->par_pwr = 20;
+        if (c[1] >= '0' && c[1] <= '7') { m->par_pwr = -15 + 5 * (c[1] - '0'); if (m->par_pwr > MENU_PWR_MAX) m->par_pwr = MENU_PWR_MAX;
           menu_save(); snprintf(ans, sizeof ans, "P%s%ld", m->par_pwr < 0 ? "M" : "", labs((long)m->par_pwr)); }
         break;
       case '3': snprintf(ans, sizeof ans, "ID"); break;
@@ -573,6 +623,7 @@ static void w_sel(String &h, const char *label, const char *name, int v, int n, 
   h += "</select></td><td></td></tr>";
 }
 static const char *o_band(int i, char *b, int n) { snprintf(b, n, "%s", i ? "free frequency" : "PMR446"); return b; }
+static const char *o_dcs(int i, char *b, int n) { snprintf(b, n, "%s", menu_dcs_name(i)); return b; }
 static const char *o_ctcss(int i, char *b, int n) { int d = menu_ctcss_dhz(i); if (!d) snprintf(b, n, "off"); else snprintf(b, n, "%d  %d.%d Hz", i, d / 10, d % 10); return b; }
 static const char *o_id(int i, char *b, int n) { static const char *const T[] = { "off", "Morse", "MP3", "Morse + MP3" }; snprintf(b, n, "%s", T[i & 3]); return b; }
 static const char *o_onoff(int i, char *b, int n) { snprintf(b, n, "%s", i ? "on" : "off"); return b; }
@@ -605,7 +656,9 @@ static void web_parrot(void)
     m->par_txhz  = arghz("tx", m->par_txhz);
     m->par_split = argl("split", 0, 1, m->par_split);
     m->par_rxhz  = arghz("rx", m->par_rxhz);
-    m->par_pwr   = argl("pwr", -15, 20, m->par_pwr);
+    m->par_pwr   = argl("pwr", -15, MENU_PWR_MAX, m->par_pwr);
+    m->par_dtx   = argl("dtx", 0, MENU_DCS_N - 1, m->par_dtx);
+    m->par_drx   = argl("drx", 0, MENU_DCS_N - 1, m->par_drx);
     m->par_ctx   = argl("ctx", 0, 38, m->par_ctx);
     m->par_crx   = argl("crx", 0, 38, m->par_crx);
     m->par_sq    = argl("sq", 3, 40, m->par_sq);
@@ -628,7 +681,7 @@ static void web_parrot(void)
     else parrot_retune();
   }
   char st[24], lv[24]; parrot_status(st, sizeof st); parrot_level(lv, sizeof lv);
-  String h; h.reserve(6000);
+  String h; h.reserve(24000);                              /* 2 x 209 DCS options */
   h += F("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
          "<title>ionos parrot</title><style>body{font:15px system-ui;margin:16px;max-width:720px}"
          "td{padding:3px 10px 3px 0;vertical-align:top}td:last-child{color:#666;font-size:13px}</style>"
@@ -645,11 +698,13 @@ static void web_parrot(void)
   w_mhz(h, "TX MHz", "tx", (uint32_t)m->par_txhz, "band free");
   w_sel(h, "Split RX", "split", (int)m->par_split, 2, o_onoff);
   w_mhz(h, "RX MHz", "rx", (uint32_t)m->par_rxhz, "split on: cross-band / split RX");
-  w_int(h, "Power dBm", "pwr", m->par_pwr, "-15..20");
+  w_int(h, "Power dBm", "pwr", m->par_pwr, "-15..12 (10 dBm radio board)");
   w_int(h, "Trim Hz", "trim", m->nfm_trim, "board carrier trim, Hz at 446 MHz (also menu 4)");
   w_sel(h, "AFC", "afc", (int)m->par_afc, 2, o_onoff);
   w_sel(h, "CTCSS TX", "ctx", (int)m->par_ctx, 39, o_ctcss);
   w_sel(h, "CTCSS RX", "crx", (int)m->par_crx, 39, o_ctcss);
+  w_sel(h, "DCS TX", "dtx", (int)m->par_dtx, MENU_DCS_N, o_dcs);
+  w_sel(h, "DCS RX", "drx", (int)m->par_drx, MENU_DCS_N, o_dcs);
   w_int(h, "Squelch dB", "sq", m->par_sq, "above the noise floor, 3..40");
   w_int(h, "Max rec s", "tot", m->par_tot, "time-out 5..60");
   w_int(h, "Delay ms", "dly", m->par_dly, "after the carrier drops, 200..5000");

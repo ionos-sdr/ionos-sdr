@@ -33,8 +33,9 @@ const int     MENU_DECIM_N = 5;
 /* ===================== settings + NVS ================================= */
 /* defaults: standalone, R=8, LoRa-APRS, dim LED; I/Q mode, ADS-B thr 10;
  * NFM TX: file 1, PMR ch 1, MINIMUM power (-15: the PA floor is ~-14 dBm), no CTCSS, once */
-/* parrot: PMR ch 1 (free: 433.500), simplex, -15 dBm, no CTCSS, 60 s, 600 ms, 20 wpm, DTMF off */
-#define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 1, 10, 1, 1, -15, 0, 0, 0, 10, 1, 1, 1, 10, \
+/* parrot: PMR ch 1 (free: 433.500), simplex, -15 dBm, no CTCSS/DCS, 60 s, 600 ms, 20 wpm, DTMF off,
+ * squelch 8 dB (ID1 2026-12-06: no false opening in 5 min even at 7; 8 opens 2 dB lower than 10) */
+#define SET_DEFAULTS { 0, 2, 433775, 3, 0, 100, 1, 10, 1, 1, -15, 0, 0, 0, 8, 1, 1, 1, 10, \
                        0, 1, 433500000, 0, 433500000, -15, 0, 0, 60, 600, 20, 0, 1, 0 }
 static menu_settings_t s_set = SET_DEFAULTS;
 static bool     s_nvs_dirty = false;
@@ -88,9 +89,13 @@ static void nvs_load(void)
   nvs_get_i32(h, "ppn",   &s_set.par_pin);
   nvs_get_i32(h, "paf",   &s_set.par_afc);
   nvs_get_i32(h, "ten",   &s_set.touch_en);
+  nvs_get_i32(h, "pdt",   &s_set.par_dtx);
+  nvs_get_i32(h, "pdr",   &s_set.par_drx);
   nvs_close(h);
+  if (s_set.par_dtx < 0 || s_set.par_dtx >= MENU_DCS_N) s_set.par_dtx = 0;
+  if (s_set.par_drx < 0 || s_set.par_drx >= MENU_DCS_N) s_set.par_drx = 0;
   if (s_set.nfm_trim < -20000 || s_set.nfm_trim > 20000) s_set.nfm_trim = 0;
-  if (s_set.par_sq < 3 || s_set.par_sq > 40) s_set.par_sq = 10;
+  if (s_set.par_sq < 3 || s_set.par_sq > 40) s_set.par_sq = 8;
   s_set.par_beep = s_set.par_beep ? 1 : 0;
   if (s_set.par_id < 0 || s_set.par_id > 3) s_set.par_id = 1;
   if (s_set.par_idfile < 1 || s_set.par_idfile > 16) s_set.par_idfile = 1;
@@ -100,7 +105,8 @@ static void nvs_load(void)
   if (s_set.par_txhz < 100000000 || s_set.par_txhz > 1000000000) s_set.par_txhz = 433500000;
   s_set.par_split = s_set.par_split ? 1 : 0;
   if (s_set.par_rxhz < 100000000 || s_set.par_rxhz > 1000000000) s_set.par_rxhz = s_set.par_txhz;
-  if (s_set.par_pwr < -15 || s_set.par_pwr > 20) s_set.par_pwr = -15;
+  if (s_set.par_pwr < -15) s_set.par_pwr = -15;
+  if (s_set.par_pwr > MENU_PWR_MAX) s_set.par_pwr = MENU_PWR_MAX;      /* stored 20 from before the ceiling */
   if (s_set.par_ctx < 0 || s_set.par_ctx > 38) s_set.par_ctx = 0;
   if (s_set.par_crx < 0 || s_set.par_crx > 38) s_set.par_crx = 0;
   if (s_set.par_tot < 5 || s_set.par_tot > 60) s_set.par_tot = 60;
@@ -113,7 +119,8 @@ static void nvs_load(void)
   if (s_set.adsb_thr < 4 || s_set.adsb_thr > 40) s_set.adsb_thr = 10;
   if (s_set.nfm_file < 1 || s_set.nfm_file > 16) s_set.nfm_file = 1;
   if (s_set.nfm_ch < 1 || s_set.nfm_ch > 16) s_set.nfm_ch = 1;
-  if (s_set.nfm_pwr < -15 || s_set.nfm_pwr > 20) s_set.nfm_pwr = -15;   /* below -15 the PA stays at ~-14 dBm (ID2, SA44B 2026-12-04) */
+  if (s_set.nfm_pwr < -15) s_set.nfm_pwr = -15;   /* below -15 the PA stays at ~-14 dBm (ID2, SA44B 2026-12-04) */
+  if (s_set.nfm_pwr > MENU_PWR_MAX) s_set.nfm_pwr = MENU_PWR_MAX;
   if (s_set.nfm_ctcss < 0 || s_set.nfm_ctcss > 38) s_set.nfm_ctcss = 0;
   s_set.nfm_rep = s_set.nfm_rep ? 1 : 0;
   if (s_set.decim_idx < 0 || s_set.decim_idx >= MENU_DECIM_N) s_set.decim_idx = 2;
@@ -160,6 +167,8 @@ static void nvs_save(void)
   nvs_set_i32(h, "ppn",   s_set.par_pin);
   nvs_set_i32(h, "paf",   s_set.par_afc);
   nvs_set_i32(h, "ten",   s_set.touch_en);
+  nvs_set_i32(h, "pdt",   s_set.par_dtx);
+  nvs_set_i32(h, "pdr",   s_set.par_drx);
   nvs_commit(h);
   nvs_close(h);
   MENU_OUT.println("MENU: settings saved");
@@ -235,6 +244,45 @@ static void apply_nfm_live(void)
 }
 static void act_nfm_stop(void) { menu_host_console("NFMSTOP"); }
 int menu_ctcss_dhz(int idx) { return (idx >= 0 && idx < 39) ? CTCSS_DHZ[idx] : 0; }
+
+/* DCS: the 104 standard codes (octal); index 1..104 = N, 105..208 = I (inverted) */
+static const uint16_t DCS_CODE[104] = {
+  0023, 0025, 0026, 0031, 0032, 0036, 0043, 0047, 0051, 0053, 0054, 0065, 0071, 0072, 0073, 0074,
+  0114, 0115, 0116, 0122, 0125, 0131, 0132, 0134, 0143, 0145, 0152, 0155, 0156, 0162, 0165, 0172,
+  0174, 0205, 0212, 0223, 0225, 0226, 0243, 0244, 0245, 0246, 0251, 0252, 0255, 0261, 0263, 0265,
+  0266, 0271, 0274, 0306, 0311, 0315, 0325, 0331, 0332, 0343, 0346, 0351, 0356, 0364, 0365, 0371,
+  0411, 0412, 0413, 0423, 0431, 0432, 0445, 0446, 0452, 0454, 0455, 0462, 0464, 0465, 0466, 0503,
+  0506, 0516, 0523, 0526, 0532, 0546, 0565, 0606, 0612, 0624, 0627, 0631, 0632, 0654, 0662, 0664,
+  0703, 0712, 0723, 0731, 0732, 0734, 0743, 0754 };
+/* Golay (23,12), g(x) = 0xC75: data = 9-bit code | 100 (bit 11), parity in bits 12..22.
+ * Checked: 023 -> 0x763813, 000 -> 0x63A800, 047 -> 0x0FD827 (bit 0 is sent first). */
+static uint32_t dcs_golay(uint32_t code)
+{
+  uint32_t d = 0x800u | (code & 0x1FFu), r = 0;
+  for (int i = 11; i >= 0; i--) {
+    uint32_t fb = ((d >> i) & 1u) ^ ((r >> 10) & 1u);
+    r = (r << 1) & 0x7FFu;
+    if (fb) r ^= 0x475u;                                  /* 0xC75 without the x^11 term */
+  }
+  return (r << 12) | d;
+}
+uint32_t menu_dcs_word(int idx)
+{
+  if (idx <= 0 || idx >= MENU_DCS_N) return 0;
+  uint32_t w = dcs_golay(DCS_CODE[(idx - 1) % 104]);
+  return idx > 104 ? (~w & 0x7FFFFFu) : w;
+}
+static char s_dcs_names[MENU_DCS_N][8];
+static const char *s_dcs_opt[MENU_DCS_N];
+static void dcs_names_init(void)
+{
+  for (int i = 0; i < MENU_DCS_N; i++) {
+    if (!i) snprintf(s_dcs_names[i], sizeof s_dcs_names[i], "off");
+    else snprintf(s_dcs_names[i], sizeof s_dcs_names[i], "D%03o%c", DCS_CODE[(i - 1) % 104], i > 104 ? 'I' : 'N');
+    s_dcs_opt[i] = s_dcs_names[i];
+  }
+}
+const char *menu_dcs_name(int idx) { if (!s_dcs_opt[0]) dcs_names_init(); return (idx >= 0 && idx < MENU_DCS_N) ? s_dcs_opt[idx] : "?"; }
 
 /* ---- parrot (never stored on: off at every boot) ---- */
 static int32_t s_par_on = 0;
@@ -393,7 +441,7 @@ static const mi_t M_NFM[] = {
   { "PMR ch",    MI_INT,   NULL, 0, NULL, apply_nfm_live, &s_set.nfm_ch,    NULL, 0, 1, 16, 1, 4 },
   { "MHz",       MI_VALUE, NULL, 0, g_nfm_freq },
   { "Trim Hz",   MI_INT,   NULL, 0, NULL, apply_nfm_live, &s_set.nfm_trim,  NULL, 0, -20000, 20000, 10, 500 },
-  { "Power dBm", MI_INT,   NULL, 0, NULL, apply_nfm_live, &s_set.nfm_pwr,   NULL, 0, -15, 20, 1, 5 },
+  { "Power dBm", MI_INT,   NULL, 0, NULL, apply_nfm_live, &s_set.nfm_pwr,   NULL, 0, -15, MENU_PWR_MAX, 1, 5 },
   { "CTCSS",     MI_ENUM,  NULL, 0, NULL, apply_nfm_live, &s_set.nfm_ctcss, OPT_CTCSS, 39 },
   { "Repeat",    MI_BOOL,  NULL, 0, NULL, apply_nfm_live, &s_set.nfm_rep },
   { "Start TX",  MI_ACTION, NULL, 0, NULL, act_nfm_start },
@@ -413,13 +461,15 @@ static const mi_t M_PARROT[] = {
   { "RX freq",   MI_INT,   NULL, 0, NULL, apply_par_rf, &s_set.par_rxhz, NULL, 0, 100000000, 1000000000, 12500, 1000000 },
   { "TX MHz",    MI_VALUE, NULL, 0, g_par_tx },
   { "RX MHz",    MI_VALUE, NULL, 0, g_par_rx },
-  { "Power dBm", MI_INT,   NULL, 0, NULL, NULL, &s_set.par_pwr,    NULL, 0, -15, 20, 1, 5 },
+  { "Power dBm", MI_INT,   NULL, 0, NULL, NULL, &s_set.par_pwr,    NULL, 0, -15, MENU_PWR_MAX, 1, 5 },
   { "Trim Hz",   MI_INT,   NULL, 0, NULL, apply_par_rf, &s_set.nfm_trim, NULL, 0, -20000, 20000, 10, 500 },
   { "AFC",       MI_BOOL,  NULL, 0, NULL, NULL, &s_set.par_afc },
   { "Calibrate", MI_ACTION,NULL, 0, g_par_cal, act_par_cal },
   { "RX offset", MI_VALUE, NULL, 0, g_par_off },
   { "CTCSS TX",  MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_ctx,    OPT_CTCSS, 39 },
   { "CTCSS RX",  MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_crx,    OPT_CTCSS, 39 },
+  { "DCS TX",    MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_dtx,    s_dcs_opt, MENU_DCS_N },
+  { "DCS RX",    MI_ENUM,  NULL, 0, NULL, NULL, &s_set.par_drx,    s_dcs_opt, MENU_DCS_N },
   { "Squelch dB",MI_INT,   NULL, 0, NULL, NULL, &s_set.par_sq,     NULL, 0, 3, 40, 1, 5 },
   { "Max rec s", MI_INT,   NULL, 0, NULL, NULL, &s_set.par_tot,    NULL, 0, 5, 60, 1, 10 },
   { "Delay ms",  MI_INT,   NULL, 0, NULL, NULL, &s_set.par_dly,    NULL, 0, 200, 5000, 100, 1000 },
@@ -526,6 +576,7 @@ static void push_level(const mi_t *items, int n, const char *title)
 /* ===================== public ========================================= */
 void menu_init(void)
 {
+  dcs_names_init();
   nvs_load();
   MENU_OUT.printf("MENU: settings mode=%ld decim=R%ld freq=%ld kHz led=%ld fft=%s\n",
                   (long)s_set.mode, (long)MENU_DECIM[s_set.decim_idx], (long)s_set.freq_khz,

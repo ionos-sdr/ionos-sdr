@@ -1049,6 +1049,10 @@ static int32_t s_nb_tick_mhz  = 14190;     /* Hz/tick x1000, 'Nk' - MEASURED @44
 static int32_t s_nb_ctcss_dhz = 0;         /* CTCSS in 0.1 Hz, 0 = off */
 static int32_t s_nb_ctcss_hz  = 350;       /* CTCSS deviation, part of the total */
 static int32_t s_nb_pwr_ddbm  = -400;      /* below range -> PA minimum */
+/* DCS (digital-coded squelch), 'Nx<word>': the 23-bit Golay word, bit 0 sent
+ * first, 134.4 bit/s NRZ, + = '1'; deviation = 'Nl' (replaces the CTCSS).
+ * After the audio: 200 ms of 134.4 Hz, the DCS turn-off code. 0 = off. */
+static uint32_t s_nb_dcs      = 0;
 
 static void nb_status(void)
 {
@@ -1058,8 +1062,9 @@ static void nb_status(void)
          (long)(s_nb_ctcss_dhz ? s_nb_ctcss_hz : 0),
          (long)(s_nb_tick_mhz / 1000), (long)(s_nb_tick_mhz % 1000),
          (long)(s_nb_ctcss_dhz / 10), (long)(s_nb_ctcss_dhz % 10), (long)s_nb_pwr_ddbm);
+  printf("# NBFM: DCS word 0x%06lx (%s)\r\n", (unsigned long)s_nb_dcs, s_nb_dcs ? "on, replaces CTCSS" : "off");
   printf("# NBFM: N=stream from ESP  Nt<Hz>[,s]=test tone  Nd<Hz> dev  Nk<mHz/tick>  "
-         "Nc<0.1Hz> CTCSS (0=off)  Nl<Hz> CTCSS dev  Np<dBm> power  N?=status\r\n");
+         "Nc<0.1Hz> CTCSS (0=off)  Nl<Hz> CTCSS/DCS dev  Nx<23-bit word> DCS (0=off)  Np<dBm> power  N?=status\r\n");
 }
 
 /* tone_hz > 0: internal test tone for secs, otherwise audio from the cmdlink. */
@@ -1068,14 +1073,18 @@ static void nb_run(int32_t tone_hz, uint32_t secs, uint8_t fmt)
   if (capturing) { printf("# capture running - wait\r\n"); return; }
   nco_init_table();
 
-  int32_t ct_hz   = s_nb_ctcss_dhz ? s_nb_ctcss_hz : 0;
+  int32_t ct_hz   = (s_nb_ctcss_dhz || s_nb_dcs) ? s_nb_ctcss_hz : 0;
   int32_t aud_hz  = s_nb_dev_hz - ct_hz;
   if (aud_hz < 0) aud_hz = 0;
   /* audio samples are int16 (+-32767 = +-aud_hz); interpolated x4 -> s4 up to
    * +-131068; off_a = (s4 * k_a) >> 17 with k_a = aud_ticks * 2^17 / (4 * 32767) */
   int32_t k_a = (int32_t)((int64_t)aud_hz * 1000 * 131072 / s_nb_tick_mhz / (4 * 32767));
   int32_t k_c = (int32_t)((int64_t)ct_hz  * 1000 * 256 / s_nb_tick_mhz / 127);
-  uint32_t ct_word = s_nb_ctcss_dhz ? nco_word(s_nb_ctcss_dhz / 10.0, (double)(NB_FS_IN * NB_UP)) : 0;
+  uint32_t ct_word = (s_nb_ctcss_dhz && !s_nb_dcs) ? nco_word(s_nb_ctcss_dhz / 10.0, (double)(NB_FS_IN * NB_UP)) : 0;
+  const uint32_t dcs_word = s_nb_dcs & 0x7FFFFFu;
+  const uint32_t dcs_inc = dcs_word ? nco_word(134.4, (double)(NB_FS_IN * NB_UP)) : 0;   /* bit clock */
+  uint32_t dcs_acc = 0, dcs_bit = 0;
+  int32_t dcs_y = 0;                                   /* shaped NRZ, +-127 << 8 (1-pole ~320 Hz) */
   uint32_t tn_word = tone_hz > 0 ? nco_word((double)tone_hz, (double)NB_FS_IN) : 0;
   int32_t tick0 = s_freq_tick;
 
@@ -1148,6 +1157,14 @@ static void nb_run(int32_t tone_hz, uint32_t secs, uint8_t fmt)
       int32_t s4 = prev * (int32_t)NB_UP + (cur - prev) * (int32_t)k;      /* x4 */
       int32_t off = tick0 + (int32_t)(((int64_t)s4 * k_a) >> 17);
       if (ct_word) { off += ((int32_t)s_sine[ct_acc >> (PHASE_BITS - SINE_BITS)] * k_c) >> 8; ct_acc += ct_word; }
+      if (dcs_word) {
+        uint32_t a = dcs_acc + dcs_inc;
+        if (a < dcs_acc) { if (++dcs_bit == 23u) dcs_bit = 0; }       /* next bit */
+        dcs_acc = a;
+        int32_t tgt = ((dcs_word >> dcs_bit) & 1u) ? (127 << 8) : -(127 << 8);
+        dcs_y += (tgt - dcs_y) >> 4;
+        off += ((dcs_y >> 8) * k_c) >> 8;
+      }
       RAIL_SetFreqOffset(s_rail, (RAIL_FrequencyOffset_t)off);
       target += whole_us;
       ns_acc += frac_ns;
@@ -1160,6 +1177,20 @@ static void nb_run(int32_t tone_hz, uint32_t secs, uint8_t fmt)
     if ((nin & 1023u) == 0u) {
       char ch;
       if (sl_iostream_getchar(sl_iostream_vcom_handle, &ch) == SL_STATUS_OK && ch != '\r' && ch != '\n') { why = "terminal"; break; }
+    }
+  }
+
+  /* ---- DCS turn-off code: 200 ms of 134.4 Hz, the receivers close at once ---- */
+  if (dcs_word && strcmp(why, "terminal") != 0) {
+    uint32_t to_word = nco_word(134.4, (double)(NB_FS_IN * NB_UP)), to_acc = 0;
+    for (uint32_t n = 0; n < (NB_FS_IN * NB_UP) / 5u; ++n) {
+      int32_t off = tick0 + (((int32_t)s_sine[to_acc >> (PHASE_BITS - SINE_BITS)] * k_c) >> 8);
+      to_acc += to_word;
+      RAIL_SetFreqOffset(s_rail, (RAIL_FrequencyOffset_t)off);
+      target += whole_us;
+      ns_acc += frac_ns;
+      if (ns_acc >= 1000u) { ns_acc -= 1000u; ++target; }
+      while ((int32_t)(RAIL_GetTime() - target) < 0) { }
     }
   }
 
@@ -1194,6 +1225,7 @@ static void nb_cmd(const char *line)
   else if (sub == 'k' && v >= 1000 && v <= 50000) s_nb_tick_mhz = (int32_t)v;
   else if (sub == 'c' && (v == 0 || (v >= 670 && v <= 2541))) s_nb_ctcss_dhz = (int32_t)v;
   else if (sub == 'l' && v >= 0 && v <= 1000) s_nb_ctcss_hz = (int32_t)v;
+  else if (sub == 'x' && v >= 0 && v <= 0x7FFFFF) s_nb_dcs = (uint32_t)v;
   else if (sub == 'p' && v >= -40 && v <= 20) s_nb_pwr_ddbm = (int32_t)(v * 10);
   else if (sub != '?') printf("# NBFM: bad argument '%s'\r\n", line);
   nb_status();

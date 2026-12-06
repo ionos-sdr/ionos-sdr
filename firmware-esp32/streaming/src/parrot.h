@@ -26,6 +26,13 @@
  *       deviation maps 1:1 to ours (8191 = 2.5 kHz).
  *   CTCSS RX: the discriminator output, 2x moving average + /25 -> 1 kHz,
  *       Goertzel 0.5 s blocks at the tone and +-6 Hz.
+ *   DCS RX (code squelch, 104 codes N/I): the same 1 kHz stream, DC removed,
+ *       8 bit-clock phases at 134.4 bit/s, the last 23 bits vs the Golay word
+ *       (<= 2 errors), two words in a row. CTCSS or DCS present opens the gate.
+ *   DCS TX: the FG23 adds it ('Nx<word>', +-500 Hz, NRZ ~300 Hz shaped) and
+ *       sends the 134.4 Hz turn-off code for 200 ms at the end; it replaces CTCSS TX.
+ *   Measured on ID1 2026-12-06 (HackRF #1): D023N 0 bit errors down to the
+ *       squelch limit (~9 dB SINAD); 023I / 047N / no code ignored.
  *
  * Off at every boot: a receiver that transmits by itself is switched on by
  * hand (menu 5 / console PARROT 1 / web).
@@ -56,7 +63,7 @@ void parrot_calibrate(void);                                     /* the next tra
 float parrot_last_offset(bool *valid);                           /* Hz, the last transmission's carrier vs our LO */
 
 /* ---- implemented by main.cpp ---- */
-bool parrot_host_key(uint32_t hz, long dbm, long ctcss_dhz);    /* the nfm_seq is loaded: key the TX (no I/Q->A0 prep) */
+bool parrot_host_key(uint32_t hz, long dbm, long ctcss_dhz, uint32_t dcs);   /* the nfm_seq is loaded: key the TX (no I/Q->A0 prep); dcs = Golay word, 0 off */
 bool parrot_host_tx_idle(void);                                  /* no TX of any kind, link free */
 void parrot_host_tune(uint32_t hz);                              /* FG23: I/Q, 50 ksps, this frequency */
 #ifdef __cplusplus
