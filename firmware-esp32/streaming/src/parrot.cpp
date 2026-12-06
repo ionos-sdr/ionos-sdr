@@ -22,7 +22,7 @@
 
 #define FS_IN        50000
 #define FS_D         25000
-#define CH_TAPS      32
+#define CH_MAX       96         /* channel FIR length limit (runtime: s_ch_taps) */
 #define REC_MAX_S    60
 #define REC_MAX      (8000 * REC_MAX_S)
 #define OPEN_BLK     4          /* 4 x 5 ms above the threshold opens */
@@ -43,8 +43,10 @@ static char      s_call[16] = "HA7DCD";
 static char      s_last[40] = "";                          /* last event, for the web page */
 
 /* RX DSP */
-static float     s_h[CH_TAPS];
-static float     s_xi[2 * CH_TAPS], s_xq[2 * CH_TAPS];
+static float     s_h[CH_MAX];
+static float     s_xi[2 * CH_MAX], s_xq[2 * CH_MAX];
+static int       s_ch_taps = 32;                          /* PARSET chtaps (measurements) */
+static float     s_ch_hz = 8500.0f;                       /* PARSET chbw: one-sided cutoff, Hz */
 static int       s_xp = 0, s_ph = 0;
 static float     s_pi = 1.0f, s_pq = 0.0f;               /* previous decimated sample */
 static nfm_dsp_t *s_dsp = NULL;
@@ -95,15 +97,26 @@ static uint32_t trimmed(uint32_t f)
 
 static void ch_design(void)
 {
-  const float fc = 8500.0f / FS_IN;                       /* cycles/sample: 7 kHz + room for a crystal that moved */
+  const int N = s_ch_taps;
+  const float fc = s_ch_hz / FS_IN;                       /* cycles/sample: 7 kHz + room for a crystal that moved */
   float sum = 0.0f;
-  for (int n = 0; n < CH_TAPS; n++) {
-    float m = n - (CH_TAPS - 1) / 2.0f, x = 2.0f * fc * m;
+  for (int n = 0; n < N; n++) {
+    float m = n - (N - 1) / 2.0f, x = 2.0f * fc * m;
     float sinc = fabsf(x) < 1e-6f ? 1.0f : sinf((float)M_PI * x) / ((float)M_PI * x);
-    float w = 0.42f - 0.5f * cosf(2.0f * (float)M_PI * n / (CH_TAPS - 1)) + 0.08f * cosf(4.0f * (float)M_PI * n / (CH_TAPS - 1));
+    float w = 0.42f - 0.5f * cosf(2.0f * (float)M_PI * n / (N - 1)) + 0.08f * cosf(4.0f * (float)M_PI * n / (N - 1));
     s_h[n] = 2.0f * fc * sinc * w; sum += s_h[n];
   }
-  for (int n = 0; n < CH_TAPS; n++) s_h[n] /= sum;
+  for (int n = 0; n < N; n++) s_h[n] /= sum;
+}
+
+/* measurements: channel filter cutoff (Hz) and length; takes effect at once */
+void parrot_set_ch(int cutoff_hz, int taps)
+{
+  if (cutoff_hz >= 2000 && cutoff_hz <= 12000) s_ch_hz = (float)cutoff_hz;
+  if (taps >= 16 && taps <= CH_MAX) s_ch_taps = taps;
+  memset(s_xi, 0, sizeof s_xi); memset(s_xq, 0, sizeof s_xq); s_xp = 0;
+  ch_design();
+  PAR_OUT.printf("PARROT: channel filter %.0f Hz, %d taps\n", (double)s_ch_hz, s_ch_taps);
 }
 
 /* ---------------- CTCSS ---------------- */
@@ -275,14 +288,16 @@ void parrot_feed(const int16_t *iq, int nsamp, uint32_t sps)
   float pacc = 0.0f; int pn = 0;
   const bool rec = (s_st == P_REC), tone = rec && s_g_dhz;
   const bool afc_on = rec && (millis() - s_open_ms) > 300u;    /* skip the squelch-open transient */
+  const int N = s_ch_taps;
+  if (s_xp >= N) s_xp = 0;
   for (int k = 0; k < nsamp; k++) {
-    s_xi[s_xp] = s_xi[s_xp + CH_TAPS] = iq[2 * k];
-    s_xq[s_xp] = s_xq[s_xp + CH_TAPS] = iq[2 * k + 1];
-    s_xp = (s_xp + 1) % CH_TAPS;
+    s_xi[s_xp] = s_xi[s_xp + N] = iq[2 * k];
+    s_xq[s_xp] = s_xq[s_xp + N] = iq[2 * k + 1];
+    s_xp = (s_xp + 1) % N;
     if ((s_ph ^= 1)) continue;                            /* every 2nd: 25 kHz */
     const float *xi = s_xi + s_xp, *xq = s_xq + s_xp;     /* oldest .. newest */
     float i = 0.0f, q = 0.0f;
-    for (int t = 0; t < CH_TAPS; t++) { i += xi[t] * s_h[CH_TAPS - 1 - t]; q += xq[t] * s_h[CH_TAPS - 1 - t]; }
+    for (int t = 0; t < N; t++) { i += xi[t] * s_h[N - 1 - t]; q += xq[t] * s_h[N - 1 - t]; }
     pacc += i * i + q * q; pn++;
     float re = i * s_pi + q * s_pq, im = q * s_pi - i * s_pq;
     s_pi = i; s_pq = q;
@@ -381,7 +396,10 @@ static bool afc_update(void)
   if (!cal && fabsf(off) < 150.0f) return false;
   float k = cal ? 1.0f : 0.8f;
   double hz446 = (double)off * k * s_afc_sign * (double)PMR_BASE_HZ / (double)parrot_hz(false);   /* trim is Hz at 446 MHz */
-  if (!cal) { if (hz446 > 600.0) hz446 = 600.0; else if (hz446 < -600.0) hz446 = -600.0; }   /* AFC: small steps, never a jump */
+  /* AFC: small steps, never a jump; a clean carrier (SNR >= 25 dB) may take a
+   * bigger one: 3 kHz of warm-up drift took 6 replies at 600 Hz (ID1 2026-12-06) */
+  const double lim = (s_last_snr >= 25.0f) ? 1500.0 : 600.0;
+  if (!cal) { if (hz446 > lim) hz446 = lim; else if (hz446 < -lim) hz446 = -lim; }
   long nt = lround((double)m->nfm_trim + hz446);
   if (nt > 20000) nt = 20000; else if (nt < -20000) nt = -20000;
   PAR_OUT.printf("PARROT: %s offset %+.0f Hz -> trim %+ld -> %+ld Hz\n", cal ? "CALIBRATE" : "AFC", (double)off, (long)m->nfm_trim, nt);

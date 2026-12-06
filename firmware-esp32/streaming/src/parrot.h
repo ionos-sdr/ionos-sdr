@@ -49,6 +49,7 @@ void parrot_level(char *b, int n);                               /* "-62/-78" po
 void parrot_set_call(const char *call);                          /* NVS */
 const char *parrot_call(void);
 void parrot_debug(bool on);                                      /* console PARDBG: level lines */
+void parrot_set_ch(int cutoff_hz, int taps);                     /* console PARSET chbw / chtaps (0 = keep) */
 uint32_t parrot_hz(bool tx);                                     /* nominal (no trim) */
 void parrot_cal_text(char *b, int n);                            /* menu: "[OK]", "TALK now", "done -1496" */
 void parrot_calibrate(void);                                     /* the next transmission (>0.8 s) sets the trim */

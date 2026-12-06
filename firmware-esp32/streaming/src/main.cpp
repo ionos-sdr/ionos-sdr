@@ -3199,6 +3199,31 @@ static void console_dispatch(const char *cmd)
     DIAG.printf("NFMTONE: %ld Hz, %ld ms, amp %ld (%ld Hz dev), %ld dBm\n", hz, ms, amp, amp * 2500 / 8191, p);
     return;
   }
+  if (!strncmp(cmd, "PARSET", 6)) {   /* PARSET [key val]: parrot settings in RAM (no NVS save) - measurements */
+    menu_settings_t *m = menu_settings_rw();
+    struct { const char *k; int32_t *v; long lo, hi; } T[] = {
+      { "sq", &m->par_sq, 3, 40 }, { "pwr", &m->par_pwr, -15, 20 }, { "ctx", &m->par_ctx, 0, 38 }, { "crx", &m->par_crx, 0, 38 },
+      { "tot", &m->par_tot, 5, 60 }, { "dly", &m->par_dly, 200, 5000 }, { "beep", &m->par_beep, 0, 1 }, { "id", &m->par_id, 0, 3 },
+      { "idmin", &m->par_idmin, 0, 60 }, { "afc", &m->par_afc, 0, 1 }, { "pin", &m->par_pin, 0, 9999 }, { "band", &m->par_band, 0, 1 },
+      { "ch", &m->par_ch, 1, 16 }, { "txhz", &m->par_txhz, 100000000, 1000000000 }, { "split", &m->par_split, 0, 1 },
+      { "rxhz", &m->par_rxhz, 100000000, 1000000000 }, { "wpm", &m->par_wpm, 5, 40 }, { "trim", &m->nfm_trim, -20000, 20000 } };
+    char k[12] = ""; long v = 0;
+    int n = sscanf(cmd + 6, " %11s %ld", k, &v);
+    if (n == 2 && !strcmp(k, "chbw"))   { parrot_set_ch((int)v, 0); return; }
+    if (n == 2 && !strcmp(k, "chtaps")) { parrot_set_ch(0, (int)v); return; }
+    bool found = n < 1, rt = false;
+    for (auto &e : T) if (n == 2 && !strcmp(k, e.k)) {
+      found = true;
+      if (v < e.lo || v > e.hi) { DIAG.printf("PARSET: %s %ld..%ld\n", e.k, e.lo, e.hi); return; }
+      *e.v = (int32_t)v; rt = !strcmp(k, "band") || !strcmp(k, "ch") || !strcmp(k, "txhz") || !strcmp(k, "split") || !strcmp(k, "rxhz") || !strcmp(k, "trim");
+    }
+    if (!found) { DIAG.printf("PARSET: unknown %s\n", k); return; }
+    if (rt) parrot_retune();
+    String s = "PARCFG:";
+    for (auto &e : T) { s += ' '; s += e.k; s += '='; s += String((long)*e.v); }
+    DIAG.println(s);
+    return;
+  }
   if (!strncmp(cmd, "PARCALL ", 8)) { parrot_set_call(cmd + 8); DIAG.printf("PARROT: call %s\n", parrot_call()); return; }
   if (!strncmp(cmd, "PARDBG", 6))  { parrot_debug(cmd[6] == '1'); return; }
   if (!strncmp(cmd, "NFMTRIM", 7)) {                                    /* NFMTRIM [Hz]: carrier trim, saved in NVS */
