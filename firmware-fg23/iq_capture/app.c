@@ -760,9 +760,29 @@ void app_init(void)
  * The synth offset is restored from s_freq_tick, NOT from the fixed
  * calibration value — otherwise every restart would discard the tuning
  * set with 'F'. */
+/* Per-board RF path ('RA<n>'): RX on SUBG_I<s_rx_ant>, TX always on path 0.
+ * Measured on ID1 2026-12-07: RAIL_TX_OPTION_ANTENNA0 alone does NOT move
+ * the TX (default path 1 -> -40 dBm instead of -6 at Np-10), so the default
+ * path is switched to 0 before every TX start (app_tx_stream) and back to
+ * the RX path in restart_rx(), which every TX end calls. */
+static uint8_t s_rx_ant = 0;
+static void ant_default(uint8_t n)
+{
+  RAIL_AntennaConfig_t ac;
+  memset(&ac, 0, sizeof ac);
+  ac.defaultPath = n ? RAIL_ANTENNA_1 : RAIL_ANTENNA_0;
+  (void)RAIL_ConfigAntenna(s_rail, &ac);
+}
+RAIL_Status_t app_tx_stream(RAIL_Handle_t h, uint16_t ch, RAIL_StreamMode_t mode)
+{
+  if (s_rx_ant) { RAIL_Idle(h, RAIL_IDLE_ABORT, true); ant_default(0); }
+  return RAIL_StartTxStreamAlt(h, ch, mode, RAIL_TX_OPTION_ANTENNA0);
+}
+
 static void restart_rx(void)
 {
   RAIL_Idle(s_rail, RAIL_IDLE_ABORT, true);
+  if (s_rx_ant) ant_default(s_rx_ant);
   RAIL_ResetFifo(s_rail, false, true);
   RAIL_StartRx(s_rail, s_channel, NULL);
   RAIL_SetFreqOffset(s_rail, (RAIL_FrequencyOffset_t)s_freq_tick);
@@ -787,7 +807,7 @@ static void tx_stream_start(RAIL_StreamMode_t mode)
     s_tx_active = false;
   }
   s_tx_mode = mode;
-  RAIL_Status_t st = RAIL_StartTxStreamAlt(s_rail, s_channel, mode, RAIL_TX_OPTION_ANTENNA0);
+  RAIL_Status_t st = app_tx_stream(s_rail, s_channel, mode);
   s_tx_active = (st == RAIL_STATUS_NO_ERROR);
   if (s_tx_active) RAIL_SetFreqOffset(s_rail, (RAIL_FrequencyOffset_t)s_freq_tick);
   printf("# TX %s ch=%u (st=%d)%s\r\n",
@@ -893,7 +913,7 @@ static void offset_speed_benchmark(void)
 {
   bool was_tx = s_tx_active;
   if (!s_tx_active) {
-    RAIL_StartTxStreamAlt(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE, RAIL_TX_OPTION_ANTENNA0);
+    app_tx_stream(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE);
     s_tx_active = true; s_tx_mode = RAIL_STREAM_CARRIER_WAVE;
   }
 
@@ -990,7 +1010,7 @@ static void nco_tone_test(double f_tone)
   nco_init_table();
   bool was_tx = s_tx_active;
   if (!s_tx_active) {
-    RAIL_StartTxStreamAlt(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE, RAIL_TX_OPTION_ANTENNA0);
+    app_tx_stream(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE);
     s_tx_active = true; s_tx_mode = RAIL_STREAM_CARRIER_WAVE;
   }
   armed = false;
@@ -1106,7 +1126,7 @@ static void nb_run(int32_t tone_hz, uint32_t secs, uint8_t fmt)
   armed = false;
   if (s_tx_active) { RAIL_StopTxStream(s_rail); s_tx_active = false; }
   RAIL_SetTxPowerDbm(s_rail, (RAIL_TxPower_t)s_nb_pwr_ddbm);
-  RAIL_Status_t st = RAIL_StartTxStreamAlt(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE, RAIL_TX_OPTION_ANTENNA0);
+  RAIL_Status_t st = app_tx_stream(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE);
   if (st != RAIL_STATUS_NO_ERROR) {
     if (tone_hz <= 0) cmdlink_audio_end();
     printf("# NBFM: StartTxStream st=%d - no TX\r\n", (int)st);
@@ -1254,7 +1274,7 @@ static void aprs_send_beacon(void)
   /* carrier on, RSSI trigger off */
   armed = false;
   if (!s_tx_active) {
-    RAIL_StartTxStreamAlt(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE, RAIL_TX_OPTION_ANTENNA0);
+    app_tx_stream(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE);
     s_tx_active = true;
     s_tx_mode = RAIL_STREAM_CARRIER_WAVE;
   }
@@ -1325,7 +1345,6 @@ static void ais_off_restore(void)
  * SUBG_I0 LNA died can listen on SUBG_I1 (L4 moved to the C13 pad, ID1
  * 2026-12-07) and still transmit through the matched SUBG_O0. Not stored
  * here: the ESP sends it after every FG23 start. */
-static uint8_t s_rx_ant = 0;
 static void ra_cmd(const char *line, bool stream_resumes)
 {
   int n = atoi(line + 2);

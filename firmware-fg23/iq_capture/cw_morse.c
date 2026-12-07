@@ -20,6 +20,9 @@
 #include "sl_iostream.h"
 #include "sl_iostream_handles.h"
 #include <stdio.h>
+
+/* app.c: TX start on path 0 whatever the RX path is (per-board 'RA<n>') */
+extern RAIL_Status_t app_tx_stream(RAIL_Handle_t h, uint16_t ch, RAIL_StreamMode_t mode);
 #include <string.h>
 #include <ctype.h>
 
@@ -133,7 +136,7 @@ static bool cw_delay_units(RAIL_Handle_t rail, uint32_t units)
 
 static bool cw_key_down(RAIL_Handle_t rail, uint16_t channel)
 {
-  RAIL_Status_t st = RAIL_StartTxStreamAlt(rail, channel, RAIL_STREAM_CARRIER_WAVE, RAIL_TX_OPTION_ANTENNA0);
+  RAIL_Status_t st = app_tx_stream(rail, channel, RAIL_STREAM_CARRIER_WAVE);
   return (st == RAIL_STATUS_NO_ERROR);
 }
 
