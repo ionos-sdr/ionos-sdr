@@ -1852,6 +1852,29 @@ extern "C" void parrot_host_tune(uint32_t hz)
 }
 extern "C" void menu_host_parrot(int on) { op_request(on ? OP_PARROT : (op_mode_t)menu_settings()->rx_mode, "menu"); }
 
+/* Per-board FG23 RX path (menu 7 "RX path", console RXPATH): 'RA<n>' to the
+ * FG23 - RX on SUBG_I<n>, TX always on path 0. The FG23 does not keep it, so
+ * it is sent again whenever the FG23 (re)starts: the radio state machine
+ * coming out of BOOT / SILENT into a running mode. Path 0 needs nothing. */
+extern "C" void menu_host_rx_path(void)
+{
+  char b[8]; snprintf(b, sizeof b, "RA%ld", (long)menu_settings()->rx_path);
+  cmdlink_send(b);
+  DIAG.printf("RXPATH: FG23 RX on path %ld, TX on path 0\n", (long)menu_settings()->rx_path);
+}
+static void rxpath_tick(uint32_t now)
+{
+  static rs_state_t last = RS_BOOT;
+  static uint32_t due = 0;
+  rs_state_t st = rs_get()->st;
+  if (st != RS_SWITCH && st != last) {
+    if ((last == RS_BOOT || last == RS_SILENT) && st != RS_BOOT && st != RS_SILENT && menu_settings()->rx_path)
+      due = now + 1500u;                                   /* let the stream settle first */
+    last = st;
+  }
+  if (due && (int32_t)(now - due) >= 0) { due = 0; if (st != RS_TX) menu_host_rx_path(); else due = now + 2000u; }
+}
+
 static void nfm_cmd_play(const char *a)
 {
   long f = 1, ch = 1, p = -40, c = 0, rep = 0;
@@ -3229,6 +3252,11 @@ static void console_dispatch(const char *cmd)
     DIAG.println(s);
     return;
   }
+  if (!strncmp(cmd, "RXPATH", 6)) {   /* RXPATH [0|1]: per-board FG23 RX path, saved in NVS, sent at once */
+    if (cmd[6]) { menu_settings_rw()->rx_path = atoi(cmd + 6) ? 1 : 0; menu_save(); }
+    menu_host_rx_path();
+    return;
+  }
   if (!strncmp(cmd, "PARCALL ", 8)) { parrot_set_call(cmd + 8); DIAG.printf("PARROT: call %s\n", parrot_call()); return; }
   if (!strncmp(cmd, "PARDBG", 6))  { parrot_debug(cmd[6] == '1'); return; }
   if (!strncmp(cmd, "NFMTRIM", 7)) {                                    /* NFMTRIM [Hz]: carrier trim, saved in NVS */
@@ -4105,6 +4133,7 @@ void loop()
   SECT(S_UI, ui_tick(now));
   menu_tick(now);
   rs_tick(now);
+  rxpath_tick(now);
   radio_view_tick(now);
   menu_decim_tick(now);
   menu_decim_start_tick(now);

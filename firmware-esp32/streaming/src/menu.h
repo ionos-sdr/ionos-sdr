@@ -65,6 +65,7 @@ typedef struct {
   int32_t touch_en;      /* resistive touch on (default off: a damp bag on the panel taps by itself) */
   int32_t par_dtx;       /* DCS TX: 0 off, 1..104 code N, 105..208 code I (menu_dcs_word) */
   int32_t par_drx;       /* DCS RX code squelch, same index */
+  int32_t rx_path;       /* per board: FG23 RX on SUBG_I0 (0) or SUBG_I1 (1, ID1 after the 2026-12-07 rework); TX always path 0 */
 } menu_settings_t;
 
 /* TX power ceiling: the BRD4265B is the 10 dBm radio board (ID2, SA44B
@@ -127,6 +128,7 @@ int  menu_ctcss_dhz(int idx);                       /* CTCSS table: 0.1 Hz, 0 = 
 uint32_t menu_dcs_word(int idx);                    /* DCS: 23-bit Golay word, bit 0 first on air; 0 = off */
 const char *menu_dcs_name(int idx);                 /* "off", "D023N", "D023I" */
 void menu_host_nfm_restart(const char *nfmplay, uint32_t delay_ms);  /* re-key with these settings */
+void menu_host_rx_path(void);                       /* send RA<n> (menu_settings()->rx_path) to the FG23 */
 
 #ifdef __cplusplus
 }

@@ -91,7 +91,9 @@ static void nvs_load(void)
   nvs_get_i32(h, "ten",   &s_set.touch_en);
   nvs_get_i32(h, "pdt",   &s_set.par_dtx);
   nvs_get_i32(h, "pdr",   &s_set.par_drx);
+  nvs_get_i32(h, "rxp",   &s_set.rx_path);
   nvs_close(h);
+  s_set.rx_path = s_set.rx_path ? 1 : 0;
   if (s_set.par_dtx < 0 || s_set.par_dtx >= MENU_DCS_N) s_set.par_dtx = 0;
   if (s_set.par_drx < 0 || s_set.par_drx >= MENU_DCS_N) s_set.par_drx = 0;
   if (s_set.nfm_trim < -20000 || s_set.nfm_trim > 20000) s_set.nfm_trim = 0;
@@ -169,6 +171,7 @@ static void nvs_save(void)
   nvs_set_i32(h, "ten",   s_set.touch_en);
   nvs_set_i32(h, "pdt",   s_set.par_dtx);
   nvs_set_i32(h, "pdr",   s_set.par_drx);
+  nvs_set_i32(h, "rxp",   s_set.rx_path);
   nvs_commit(h);
   nvs_close(h);
   MENU_OUT.println("MENU: settings saved");
@@ -199,8 +202,10 @@ static void act_factory(void)
 {
   const menu_settings_t d = SET_DEFAULTS;
   int32_t trim = s_set.nfm_trim;          /* a per-board calibration, not a preference: kept */
+  int32_t rxp = s_set.rx_path;            /* a per-board hardware fact: kept */
   s_set = d;
   s_set.nfm_trim = trim;
+  s_set.rx_path = rxp;
   nvs_save();
   apply_led(); apply_fft(); apply_mode();
   op_request((op_mode_t)s_set.rx_mode, "factory reset");
@@ -426,6 +431,7 @@ static const mi_t M_SYS[] = {
   { "Save now",   MI_ACTION, NULL, 0, NULL, act_save },
   { "Touch",      MI_BOOL,   NULL, 0, NULL, NULL, &s_set.touch_en },
   { "Touch cal",  MI_ACTION, NULL, 0, NULL, act_tcal },
+  { "RX path",    MI_INT,    NULL, 0, NULL, menu_host_rx_path, &s_set.rx_path, NULL, 0, 0, 1, 1, 1 },
   { "Factory reset", MI_ACTION, NULL, 0, NULL, act_factory },
 };
 static const mi_t M_RADIO[] = {

@@ -787,7 +787,7 @@ static void tx_stream_start(RAIL_StreamMode_t mode)
     s_tx_active = false;
   }
   s_tx_mode = mode;
-  RAIL_Status_t st = RAIL_StartTxStream(s_rail, s_channel, mode);
+  RAIL_Status_t st = RAIL_StartTxStreamAlt(s_rail, s_channel, mode, RAIL_TX_OPTION_ANTENNA0);
   s_tx_active = (st == RAIL_STATUS_NO_ERROR);
   if (s_tx_active) RAIL_SetFreqOffset(s_rail, (RAIL_FrequencyOffset_t)s_freq_tick);
   printf("# TX %s ch=%u (st=%d)%s\r\n",
@@ -893,7 +893,7 @@ static void offset_speed_benchmark(void)
 {
   bool was_tx = s_tx_active;
   if (!s_tx_active) {
-    RAIL_StartTxStream(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE);
+    RAIL_StartTxStreamAlt(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE, RAIL_TX_OPTION_ANTENNA0);
     s_tx_active = true; s_tx_mode = RAIL_STREAM_CARRIER_WAVE;
   }
 
@@ -990,7 +990,7 @@ static void nco_tone_test(double f_tone)
   nco_init_table();
   bool was_tx = s_tx_active;
   if (!s_tx_active) {
-    RAIL_StartTxStream(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE);
+    RAIL_StartTxStreamAlt(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE, RAIL_TX_OPTION_ANTENNA0);
     s_tx_active = true; s_tx_mode = RAIL_STREAM_CARRIER_WAVE;
   }
   armed = false;
@@ -1106,7 +1106,7 @@ static void nb_run(int32_t tone_hz, uint32_t secs, uint8_t fmt)
   armed = false;
   if (s_tx_active) { RAIL_StopTxStream(s_rail); s_tx_active = false; }
   RAIL_SetTxPowerDbm(s_rail, (RAIL_TxPower_t)s_nb_pwr_ddbm);
-  RAIL_Status_t st = RAIL_StartTxStream(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE);
+  RAIL_Status_t st = RAIL_StartTxStreamAlt(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE, RAIL_TX_OPTION_ANTENNA0);
   if (st != RAIL_STATUS_NO_ERROR) {
     if (tone_hz <= 0) cmdlink_audio_end();
     printf("# NBFM: StartTxStream st=%d - no TX\r\n", (int)st);
@@ -1254,7 +1254,7 @@ static void aprs_send_beacon(void)
   /* carrier on, RSSI trigger off */
   armed = false;
   if (!s_tx_active) {
-    RAIL_StartTxStream(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE);
+    RAIL_StartTxStreamAlt(s_rail, s_channel, RAIL_STREAM_CARRIER_WAVE, RAIL_TX_OPTION_ANTENNA0);
     s_tx_active = true;
     s_tx_mode = RAIL_STREAM_CARRIER_WAVE;
   }
@@ -1320,6 +1320,35 @@ static void ais_off_restore(void)
   set_freq_tick(s_freq_tick);
 }
 
+/* 'RA<n>': the RX path, n = 0 / 1. TX always goes out on path 0 (every TX
+ * start uses RAIL_TX_OPTION_ANTENNA0, tx_stream_start()), so a board whose
+ * SUBG_I0 LNA died can listen on SUBG_I1 (L4 moved to the C13 pad, ID1
+ * 2026-12-07) and still transmit through the matched SUBG_O0. Not stored
+ * here: the ESP sends it after every FG23 start. */
+static uint8_t s_rx_ant = 0;
+static void ra_cmd(const char *line, bool stream_resumes)
+{
+  int n = atoi(line + 2);
+  if (line[2] < '0' || line[2] > '1') { printf("# RA<n>: RX path n = 0 / 1 (TX stays on 0), now %u\r\n", (unsigned)s_rx_ant); return; }
+  RAIL_Idle(s_rail, RAIL_IDLE_ABORT, true);
+  RAIL_AntennaConfig_t ac;
+  memset(&ac, 0, sizeof ac);
+  /* the RX option alone does not move the receiver (measured: RA1 with
+   * defaultPath 0 stayed deaf) - the default path must follow the RX path;
+   * TX is pinned to path 0 by RAIL_TX_OPTION_ANTENNA0 on every start */
+  ac.defaultPath = n ? RAIL_ANTENNA_1 : RAIL_ANTENNA_0;
+  RAIL_Status_t s1 = RAIL_ConfigAntenna(s_rail, &ac);
+  RAIL_Status_t s2 = RAIL_ConfigRxOptions(s_rail, RAIL_RX_OPTION_ANTENNA_AUTO,
+                                          n ? RAIL_RX_OPTION_ANTENNA1 : RAIL_RX_OPTION_ANTENNA0);
+  s_rx_ant = (uint8_t)n;
+  if (!stream_resumes && !s_tx_active && !capturing) {
+    RAIL_ResetFifo(s_rail, false, true);
+    RAIL_StartRx(s_rail, s_channel, NULL);
+    RAIL_SetFreqOffset(s_rail, (RAIL_FrequencyOffset_t)s_freq_tick);
+  }
+  printf("# RA%d: RX path %d, TX path 0 (ConfigAntenna st=%d, RxOptions st=%d)\r\n", n, n, (int)s1, (int)s2);
+}
+
 /* Process one command line (terminated by newline/Enter).
  *
  * IT HAS TWO CALLERS: the terminal (app_process_action) and — if wired —
@@ -1342,7 +1371,7 @@ static void handle_line(const char *line)
    * byte even a non-existent command would force the stream through a
    * stop-tune-start cycle — a visible gap in the waterfall, for nothing.
    * ('F' is not on the list: it handles the stop and restart itself.) */
-  static const char NEEDS_STOP[] = "cwpxbzydfkngMWAN";
+  static const char NEEDS_STOP[] = "cwpxbzydfkngMWANR";   /* R: RA<n> RX path */
   bool resume_after = false;
 
   /* On-chip AIS owns the radio and the SPI like the stream does: any other
@@ -1357,7 +1386,9 @@ static void handle_line(const char *line)
     resume_after = stream_suspend();
   }
 
-  if (c == 'c') {
+  if (c == 'R' && line[1] == 'A') {   /* RX antenna (per board, sent by the ESP) */
+    ra_cmd(line, resume_after);
+  } else if (c == 'c') {
     if (s_tx_active) {
       printf("# TX running — 'x' (stop) first, then capture\r\n");
     } else if (!capturing) {

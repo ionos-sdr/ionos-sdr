@@ -133,7 +133,7 @@ static bool cw_delay_units(RAIL_Handle_t rail, uint32_t units)
 
 static bool cw_key_down(RAIL_Handle_t rail, uint16_t channel)
 {
-  RAIL_Status_t st = RAIL_StartTxStream(rail, channel, RAIL_STREAM_CARRIER_WAVE);
+  RAIL_Status_t st = RAIL_StartTxStreamAlt(rail, channel, RAIL_STREAM_CARRIER_WAVE, RAIL_TX_OPTION_ANTENNA0);
   return (st == RAIL_STATUS_NO_ERROR);
 }
 
