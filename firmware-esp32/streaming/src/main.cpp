@@ -1829,7 +1829,7 @@ static void nfm_key(uint32_t hz, long p, long c, bool prep, uint32_t dcs = 0)
 static uint32_t nfm_menu_hz(void)
 {
   const menu_settings_t *m = menu_settings();
-  return (uint32_t)((int32_t)(446006250u + (uint32_t)(m->nfm_ch - 1) * 12500u) + m->nfm_trim);
+  return (uint32_t)((int32_t)(446006250u + (uint32_t)(m->nfm_ch - 1) * 12500u) + menu_trim_eff());
 }
 
 extern "C" bool parrot_host_key(uint32_t hz, long dbm, long ctcss_dhz, uint32_t dcs)
@@ -1862,6 +1862,18 @@ extern "C" void menu_host_rx_path(void)
   cmdlink_send(b);
   DIAG.printf("RXPATH: FG23 RX on path %ld, TX on path 0\n", (long)menu_settings()->rx_path);
 }
+/* FG23 die temperature over SWD every 5 s (not while transmitting): the crystal
+ * sits next to it; menu_trim_eff() uses it once Calibrate has learnt a slope */
+static void temp_tick(uint32_t now)
+{
+  static uint32_t t = 0;
+  if (now - t < 5000u) return;
+  t = now;
+  if (fm_state != 0 || s_fm_active) return;
+  float c;
+  if (fg23_temp_c(&c)) menu_set_temp(c);
+}
+
 static void rxpath_tick(uint32_t now)
 {
   static rs_state_t last = RS_BOOT;
@@ -1887,7 +1899,7 @@ static void nfm_cmd_play(const char *a)
   else if (ch >= 100000 && ch <= 1000000) hz = (uint32_t)ch * 1000u;          /* kHz, e.g. 433075 */
   else { DIAG.println("NFM: channel 1..16 (PMR446) or a frequency in kHz"); return; }
   if (!op_tx_allowed(hz)) { DIAG.println("NFM: TX only in 144-146, 430-440 MHz or PMR446"); return; }
-  hz = (uint32_t)((int32_t)hz + menu_settings()->nfm_trim);                  /* per-board carrier trim (NFMTRIM) */
+  hz = (uint32_t)((int32_t)hz + menu_trim_eff());                            /* per-board carrier trim (NFMTRIM) + temperature */
   if (!nfm_play_start((int)f - 1, rep != 0)) {
     DIAG.printf("NFM: cannot play file %ld (%d on flash)%s%s\n", f, nfm_file_count(),
                 nfm_play_err()[0] ? ": " : "", nfm_play_err());
@@ -2043,7 +2055,7 @@ static ui_page_t op_page(op_mode_t m)
  * APRS, CW and AIS on frequency */
 static void op_tune_trimmed(uint32_t khz)
 {
-  int64_t hz = (int64_t)khz * 1000 + (int64_t)menu_settings()->nfm_trim * (int64_t)khz * 1000 / 446006250LL;
+  int64_t hz = (int64_t)khz * 1000 + (int64_t)menu_trim_eff() * (int64_t)khz * 1000 / 446006250LL;
   if (rtl_pending_set((uint32_t)(hz / 1000))) rtl_pending_set_frac((uint16_t)(hz % 1000));
 }
 
@@ -2731,6 +2743,40 @@ static void flush_tcp(void)
 
 /* The ACTUAL processing. Blocks arrive here already in CORRECT time order -
  * see the reorderer in process(). */
+/* IQDUMP <n>: the next n raw int16 I/Q pairs as they arrive from the FG23
+ * (before any ESP DSP), then hex on the console: "IQDUMP n=.. sps=..", lines of
+ * 64 bytes, "IQDUMP end". Measurement aid (sensitivity hunt 2026-12-10): the
+ * PC computes C/N0, noise density, spurs from it. Printed a few lines per loop. */
+static int16_t *s_iqd = NULL;
+static volatile int32_t s_iqd_want = 0, s_iqd_n = 0;
+static uint32_t s_iqd_sps = 0;
+static int32_t s_iqd_out = -1;                     /* byte index being printed, -1 = idle */
+static void iqdump_feed(const int16_t *iq, int nsamp, uint32_t sps)
+{
+  if (!s_iqd_want || s_iqd_n >= s_iqd_want) return;
+  int k = nsamp; if (k > s_iqd_want - s_iqd_n) k = s_iqd_want - s_iqd_n;
+  memcpy(s_iqd + 2 * s_iqd_n, iq, (size_t)k * 4); s_iqd_n += k; s_iqd_sps = sps;
+}
+static void iqdump_cmd(const char *a)
+{
+  long n = atol(a); if (n < 256) n = 256; if (n > 262144) n = 262144;
+  free(s_iqd); s_iqd = (int16_t *)heap_caps_malloc((size_t)n * 4, MALLOC_CAP_SPIRAM);
+  if (!s_iqd) { DIAG.println("IQDUMP: no memory"); return; }
+  s_iqd_n = 0; s_iqd_out = -1; s_iqd_want = n;
+}
+static void iqdump_tick(void)
+{
+  if (!s_iqd_want || s_iqd_n < s_iqd_want) return;
+  const uint8_t *p = (const uint8_t *)s_iqd; const int32_t tot = s_iqd_want * 4;
+  if (s_iqd_out < 0) { DIAG.printf("IQDUMP n=%ld sps=%lu\n", (long)s_iqd_want, (unsigned long)s_iqd_sps); s_iqd_out = 0; }
+  for (int l = 0; l < 24 && s_iqd_out < tot; l++) {
+    char h[132]; int m = tot - s_iqd_out; if (m > 64) m = 64;
+    for (int i = 0; i < m; i++) snprintf(h + 2 * i, 3, "%02x", p[s_iqd_out + i]);
+    DIAG.println(h); s_iqd_out += m;
+  }
+  if (s_iqd_out >= tot) { DIAG.println("IQDUMP end"); s_iqd_want = 0; s_iqd_out = -1; free(s_iqd); s_iqd = NULL; }
+}
+
 static void deliver(const uint8_t *b)
 {
   const blk_hdr_t *h = (const blk_hdr_t *)b;
@@ -2815,6 +2861,7 @@ static void deliver(const uint8_t *b)
   if (!usbhost_usb_mode() && cur_sps <= 100000u && ui_mode() == UI_PAGE_AIS) ais_mode_feed(iq, nsamp, cur_sps);
   /* parrot: its own NBFM demodulator on the NFM TX channel (50 ksps) */
   if (parrot_on() && !usbhost_usb_mode()) parrot_feed(iq, nsamp, cur_sps);
+  iqdump_feed(iq, nsamp, cur_sps);
 
   /* --- (a) USB: the WHOLE block goes, header included. The PC side strips
    * the header; in return it can resynchronise on the magic at any time,
@@ -3224,6 +3271,15 @@ static void console_dispatch(const char *cmd)
     DIAG.printf("NFMTONE: %ld Hz, %ld ms, amp %ld (%ld Hz dev), %ld dBm\n", hz, ms, amp, amp * 2500 / 8191, p);
     return;
   }
+  if (!strcmp(cmd, "PARCAL")) { parrot_calibrate(); return; }   /* the next transmission (a reference) sets the trim */
+  if (!strcmp(cmd, "TEMP")) {          /* FG23 die temperature, effective trim, slope */
+    float c = NAN; bool ok = fg23_temp_c(&c); if (ok) menu_set_temp(c);
+    const menu_settings_t *m = menu_settings();
+    DIAG.printf("TEMP: FG23 %s%.2f C | trim %+ld Hz at %s, slope %+.1f Hz/C -> effective %+ld Hz\n", ok ? "" : "(read failed) ",
+                (double)c, (long)m->nfm_trim, m->trim_tref == MENU_TREF_NONE ? "(no ref)" : String(m->trim_tref / 100.0, 2).c_str(),
+                m->trim_tcs / 10.0, (long)menu_trim_eff());
+    return;
+  }
   if (!strncmp(cmd, "PARSET", 6)) {   /* PARSET [key val]: parrot settings in RAM (no NVS save) - measurements */
     menu_settings_t *m = menu_settings_rw();
     struct { const char *k; int32_t *v; long lo, hi; } T[] = {
@@ -3232,7 +3288,8 @@ static void console_dispatch(const char *cmd)
       { "tot", &m->par_tot, 5, 60 }, { "dly", &m->par_dly, 200, 5000 }, { "beep", &m->par_beep, 0, 1 }, { "id", &m->par_id, 0, 3 },
       { "idmin", &m->par_idmin, 0, 60 }, { "afc", &m->par_afc, 0, 1 }, { "pin", &m->par_pin, 0, 9999 }, { "band", &m->par_band, 0, 1 },
       { "ch", &m->par_ch, 1, 16 }, { "txhz", &m->par_txhz, 100000000, 1000000000 }, { "split", &m->par_split, 0, 1 },
-      { "rxhz", &m->par_rxhz, 100000000, 1000000000 }, { "wpm", &m->par_wpm, 5, 40 }, { "trim", &m->nfm_trim, -20000, 20000 } };
+      { "rxhz", &m->par_rxhz, 100000000, 1000000000 }, { "wpm", &m->par_wpm, 5, 40 }, { "trim", &m->nfm_trim, -20000, 20000 },
+      { "echo", &m->par_echo, 0, 1 }, { "tcs", &m->trim_tcs, -3000, 3000 }, { "tref", &m->trim_tref, MENU_TREF_NONE, 15000 } };
     char k[12] = ""; long v = 0;
     int n = sscanf(cmd + 6, " %11s %ld", k, &v);
     if (n == 2 && !strcmp(k, "chbw"))   { parrot_set_ch((int)v, 0); return; }
@@ -3252,6 +3309,7 @@ static void console_dispatch(const char *cmd)
     DIAG.println(s);
     return;
   }
+  if (!strncmp(cmd, "IQDUMP", 6)) { iqdump_cmd(cmd + 6); return; }
   if (!strncmp(cmd, "RXPATH", 6)) {   /* RXPATH [0|1]: per-board FG23 RX path, saved in NVS, sent at once */
     if (cmd[6]) { menu_settings_rw()->rx_path = atoi(cmd + 6) ? 1 : 0; menu_save(); }
     menu_host_rx_path();
@@ -4134,6 +4192,8 @@ void loop()
   menu_tick(now);
   rs_tick(now);
   rxpath_tick(now);
+  temp_tick(now);
+  iqdump_tick();
   radio_view_tick(now);
   menu_decim_tick(now);
   menu_decim_start_tick(now);

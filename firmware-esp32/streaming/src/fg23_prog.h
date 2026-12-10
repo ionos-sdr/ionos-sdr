@@ -16,3 +16,4 @@
  *                                    halt-on-reset, erase, program, verify,
  *                                    run. Ends with "DONE OK" or "ERR ...". */
 bool fg23_prog_cmd(const char *line, HardwareSerial &io);
+bool fg23_temp_c(float *c);            /* FG23 die temperature over SWD, false = no read */

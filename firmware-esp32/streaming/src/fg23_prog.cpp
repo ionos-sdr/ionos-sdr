@@ -146,6 +146,18 @@ bool fg23_prog_cmd(const char *line, HardwareSerial &io)
     swd::release();
     return true;
   }
+  /* FGWR <hex addr> <hex value>: write one FG23 word over SWD while it runs
+   * (measurement aid: AGC MANGAIN 0xB800C044 etc. - RAIL reloads its own
+   * registers on every RX restart, so a write lasts until the next one) */
+  if (!strncmp(line, "FGWR ", 5) && sscanf(line + 5, "%lx %lx", &a, &c) == 2) {
+    uint32_t dpidr = 0, apidr = 0;
+    if (!swd::connect(&dpidr, &apidr)) { io.println("ERR swd"); swd::release(); return true; }
+    uint32_t v = 0;
+    bool ok = swd::mem_w((uint32_t)a, (uint32_t)c) && swd::mem_r((uint32_t)a, &v);
+    io.printf("FGWR %08lX <- %08lX: %s, reads %08lX\n", a, c, ok ? "ok" : "FAIL", (unsigned long)v);
+    swd::release();
+    return true;
+  }
   if (!strncmp(line, "FGFW ", 5) && sscanf(line + 5, "%lx %lu %lx", &a, &l, &c) == 3) {
     program(io, (uint32_t)a, (uint32_t)l, (uint32_t)c);
     return true;
@@ -153,6 +165,22 @@ bool fg23_prog_cmd(const char *line, HardwareSerial &io)
   return false;
 }
 
+/* FG23 die temperature: EMU TEMP (secure alias 0x50004088), TEMP[10:2] in K
+ * plus TEMPLSB[1:0] = quarter K, updated by the EMU on its own (~250 ms).
+ * Read over SWD while the FG23 runs (2026-12-10: 0x4BA = 302.5 K = 29.4 C). */
+bool fg23_temp_c(float *c)
+{
+  uint32_t dpidr = 0, apidr = 0, v = 0;
+  if (!swd::connect(&dpidr, &apidr)) { swd::release(); return false; }
+  bool ok = swd::mem_r(0x50004088u, &v);
+  swd::release();
+  uint32_t q = v & 0x7FFu;                                /* quarter kelvin */
+  if (!ok || q < 4u * 230u || q > 4u * 400u) return false;
+  *c = (float)q / 4.0f - 273.15f;
+  return true;
+}
+
 #else
 bool fg23_prog_cmd(const char *, HardwareSerial &) { return false; }
+bool fg23_temp_c(float *) { return false; }
 #endif

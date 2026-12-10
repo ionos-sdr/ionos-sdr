@@ -66,7 +66,16 @@ typedef struct {
   int32_t par_dtx;       /* DCS TX: 0 off, 1..104 code N, 105..208 code I (menu_dcs_word) */
   int32_t par_drx;       /* DCS RX code squelch, same index */
   int32_t rx_path;       /* per board: FG23 RX on SUBG_I0 (0) or SUBG_I1 (1, ID1 after the 2026-12-07 rework); TX always path 0 */
+  int32_t par_echo;      /* parrot: reply on the received carrier (default on) */
+  int32_t trim_tcs;      /* per board: trim slope, 0.1 Hz (at 446 MHz) per deg C of the FG23 die, learnt by Calibrate */
+  int32_t trim_tref;     /* per board: FG23 die temperature of nfm_trim, 0.01 C; MENU_TREF_NONE = not known */
 } menu_settings_t;
+#define MENU_TREF_NONE (-100000)
+
+int32_t menu_trim_eff(void);           /* nfm_trim + slope x (T - tref): what tuning uses */
+void    menu_set_temp(float c);        /* FG23 die temperature (main.cpp polls it over SWD) */
+float   menu_temp(void);               /* NAN = unknown */
+void    menu_trim_cal(int32_t eff, float c, char *log, int n);   /* a calibration: eff trim measured at c */
 
 /* TX power ceiling: the BRD4265B is the 10 dBm radio board (ID2, SA44B
  * 2026-12-04: +10.6 dBm at a 10 dBm request, saturating ~12 dBm above it) */

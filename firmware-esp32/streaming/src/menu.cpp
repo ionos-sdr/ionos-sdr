@@ -92,6 +92,11 @@ static void nvs_load(void)
   nvs_get_i32(h, "pdt",   &s_set.par_dtx);
   nvs_get_i32(h, "pdr",   &s_set.par_drx);
   nvs_get_i32(h, "rxp",   &s_set.rx_path);
+  { int32_t e = 1, t = 0, r = MENU_TREF_NONE;
+    nvs_get_i32(h, "pec", &e); nvs_get_i32(h, "tcs", &t); nvs_get_i32(h, "tref", &r);
+    s_set.par_echo = e ? 1 : 0;
+    s_set.trim_tcs = (t < -3000 || t > 3000) ? 0 : t;
+    s_set.trim_tref = (r < -4000 || r > 15000) ? MENU_TREF_NONE : r; }
   nvs_close(h);
   s_set.rx_path = s_set.rx_path ? 1 : 0;
   if (s_set.par_dtx < 0 || s_set.par_dtx >= MENU_DCS_N) s_set.par_dtx = 0;
@@ -172,6 +177,9 @@ static void nvs_save(void)
   nvs_set_i32(h, "pdt",   s_set.par_dtx);
   nvs_set_i32(h, "pdr",   s_set.par_drx);
   nvs_set_i32(h, "rxp",   s_set.rx_path);
+  nvs_set_i32(h, "pec",   s_set.par_echo);
+  nvs_set_i32(h, "tcs",   s_set.trim_tcs);
+  nvs_set_i32(h, "tref",  s_set.trim_tref);
   nvs_commit(h);
   nvs_close(h);
   MENU_OUT.println("MENU: settings saved");
@@ -203,9 +211,12 @@ static void act_factory(void)
   const menu_settings_t d = SET_DEFAULTS;
   int32_t trim = s_set.nfm_trim;          /* a per-board calibration, not a preference: kept */
   int32_t rxp = s_set.rx_path;            /* a per-board hardware fact: kept */
+  int32_t tcs = s_set.trim_tcs, tref = s_set.trim_tref;
   s_set = d;
   s_set.nfm_trim = trim;
   s_set.rx_path = rxp;
+  s_set.trim_tcs = tcs; s_set.trim_tref = tref;
+  s_set.par_echo = 1;
   nvs_save();
   apply_led(); apply_fft(); apply_mode();
   op_request((op_mode_t)s_set.rx_mode, "factory reset");
@@ -307,6 +318,42 @@ void menu_set_nfm_trim(int32_t hz)
 {
   if (hz < -20000 || hz > 20000) return;
   s_set.nfm_trim = hz; nvs_save(); s_nvs_dirty = false;
+}
+
+/* ---- crystal temperature compensation (2026-12-10) ----
+ * The board has a plain crystal; it drifts ~kHz at 446 MHz while warming up.
+ * The FG23 die (next to the crystal) temperature comes over SWD (EMU TEMP);
+ * Calibrate against a reference stores (trim, T) and, when it has a second
+ * point >= 2 C away, the slope. Tuning then uses nfm_trim + slope x (T - tref). */
+static float s_temp_c = NAN;
+void  menu_set_temp(float c) { s_temp_c = c; }
+float menu_temp(void) { return s_temp_c; }
+int32_t menu_trim_eff(void)
+{
+  if (!s_set.trim_tcs || s_set.trim_tref == MENU_TREF_NONE || isnan(s_temp_c)) return s_set.nfm_trim;
+  double d = s_set.trim_tcs / 10.0 * ((double)s_temp_c - s_set.trim_tref / 100.0);
+  if (d > 5000.0) d = 5000.0; else if (d < -5000.0) d = -5000.0;
+  return s_set.nfm_trim + (int32_t)lround(d);
+}
+void menu_trim_cal(int32_t eff, float c, char *log, int n)
+{
+  if (isnan(c)) {                                   /* no temperature: a plain trim */
+    s_set.nfm_trim = eff;
+    snprintf(log, n, "no temperature: trim %+ld, slope unchanged", (long)eff);
+  } else if (s_set.trim_tref != MENU_TREF_NONE && fabs(c - s_set.trim_tref / 100.0) >= 2.0) {
+    double dt = c - s_set.trim_tref / 100.0, slope = (eff - s_set.nfm_trim) / dt;   /* Hz/C between the two points */
+    double old = s_set.trim_tcs / 10.0, nw = s_set.trim_tcs ? 0.5 * (old + slope) : slope;
+    if (nw > 300.0) nw = 300.0; else if (nw < -300.0) nw = -300.0;
+    s_set.trim_tcs = (int32_t)lround(nw * 10.0);
+    snprintf(log, n, "%.1f C (prev point %.1f C): slope %+.1f -> %+.1f Hz/C (this pair %+.1f)",
+             (double)c, s_set.trim_tref / 100.0, old, nw, slope);
+    s_set.nfm_trim = eff; s_set.trim_tref = (int32_t)lround(c * 100.0);
+  } else {
+    snprintf(log, n, "%.1f C: reference point set, slope %+.1f Hz/C kept (a second point >= 2 C away refines it)",
+             (double)c, s_set.trim_tcs / 10.0);
+    s_set.nfm_trim = eff; s_set.trim_tref = (int32_t)lround(c * 100.0);
+  }
+  nvs_save(); s_nvs_dirty = false;
 }
 
 /* ===================== item model ===================================== */
