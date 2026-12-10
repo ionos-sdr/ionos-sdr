@@ -295,8 +295,16 @@ RAIL_Status_t RAILCb_SetupRxFifo(RAIL_Handle_t railHandle)
  * ISR context (RAIL almost always calls from an interrupt) — only FIFO
  * reading and indexing, nothing else. A direct descendant of the
  * geckokapula rail_callback(). */
+/* RAIL_EVENT_CAL_NEEDED (one-time IR cal, temperature VCO cal) was never served
+ * before 2026-12-10: no RAIL_Calibrate() anywhere, so the image rejection ran
+ * uncalibrated. The flag is served from the main loop (app_process_action). */
+static volatile bool s_cal_needed = false;
+volatile uint32_t g_cal_dbg[4];    /* SWD: count, last status, last pending mask, B-entry cals */
+
 void sl_rail_util_on_event(RAIL_Handle_t rail_handle, RAIL_Events_t events)
 {
+  if (events & RAIL_EVENT_CAL_NEEDED) s_cal_needed = true;
+
   /* Benchmark mode ('k'): during measurement the module's own drain and
    * counters run, the capture branch here is skipped entirely. */
   if (iq_bench_on_event(rail_handle, events)) return;
@@ -1748,6 +1756,15 @@ void app_process_action(void)
 
   char ch;
   bool have_ch = false;
+
+  if (s_cal_needed) {
+    s_cal_needed = false;
+    RAIL_CalMask_t pend = RAIL_GetPendingCal(s_rail);
+    RAIL_Status_t cs = RAIL_Calibrate(s_rail, NULL, RAIL_CAL_ALL_PENDING);
+    g_cal_dbg[0]++; g_cal_dbg[1] = (uint32_t)cs; g_cal_dbg[2] = (uint32_t)pend;
+    printf("# cal: pending 0x%08lX -> RAIL_Calibrate st %d (n %lu)\r\n",
+           (unsigned long)pend, (int)cs, (unsigned long)g_cal_dbg[0]);
+  }
 
   /* --- continuous stream: the main loop's job is the pump. Any incoming
    * character stops it. --- */
